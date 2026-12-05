@@ -7,7 +7,12 @@ _conn = None
 def get_connection():
     global _conn
     if _conn is None:
-        _conn = sqlite3.connect(MEDIA_ORGANIZER_DB_PATH, timeout=30, detect_types=sqlite3.PARSE_DECLTYPES, uri=True)
+        _conn = sqlite3.connect(MEDIA_ORGANIZER_DB_PATH, timeout=60, detect_types=sqlite3.PARSE_DECLTYPES, uri=True)
+        try:
+            _conn.execute("PRAGMA busy_timeout = 60000;")
+            _conn.execute("PRAGMA journal_mode = WAL;")
+        except sqlite3.Error:
+            pass
     return _conn
 
 def get_cursor():

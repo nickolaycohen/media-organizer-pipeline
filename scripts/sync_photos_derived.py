@@ -299,32 +299,39 @@ def sync_assets(media_cursor, logger):
             )
         """)
         # Also preserve MomentsAlbumName for unselected / Highrated event assets tagged under a Media Organizer Moment
+        media_cursor.execute("CREATE INDEX IF NOT EXISTS idx_moment_tags_asset_id ON moment_tags(asset_id, id DESC)")
+        media_cursor.execute("DROP TABLE IF EXISTS temp._tmp_moment_tag_map")
         media_cursor.execute("""
-            UPDATE assets
-            SET MomentsAlbumName = (
-                SELECT mt.moment_name
+            CREATE TEMP TABLE _tmp_moment_tag_map AS
+            SELECT asset_id, moment_name
+            FROM (
+                SELECT
+                    mt.asset_id,
+                    mt.moment_name,
+                    ROW_NUMBER() OVER (PARTITION BY mt.asset_id ORDER BY mt.id DESC) AS rn
                 FROM moment_tags mt
-                WHERE mt.asset_id = assets.asset_id
-                  AND TRIM(COALESCE(mt.moment_name, '')) != ''
+                WHERE TRIM(COALESCE(mt.moment_name, '')) != ''
                   AND EXISTS (
                       SELECT 1 FROM media_organizer_albums moa
                       WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
                         AND moa.is_folder = 0
                         AND LOWER(TRIM(moa.album_name)) = LOWER(TRIM(mt.moment_name))
                   )
-                ORDER BY mt.id DESC
-                LIMIT 1
+            )
+            WHERE rn = 1
+        """)
+        media_cursor.execute("CREATE UNIQUE INDEX temp._idx_tmp_mtm_asset ON _tmp_moment_tag_map(asset_id)")
+        media_cursor.execute("""
+            UPDATE assets
+            SET MomentsAlbumName = (
+                SELECT m.moment_name
+                FROM _tmp_moment_tag_map m
+                WHERE m.asset_id = assets.asset_id
             )
             WHERE (COALESCE(TRIM(MomentsAlbumName), '') = '' OR LOWER(TRIM(MomentsAlbumName)) = 'highrated assets')
-              AND EXISTS (
-                  SELECT 1 FROM moment_tags mt
-                  JOIN media_organizer_albums moa
-                    ON COALESCE(moa.library_scope, 'all_media') = 'organizer'
-                   AND moa.is_folder = 0
-                   AND LOWER(TRIM(moa.album_name)) = LOWER(TRIM(mt.moment_name))
-                  WHERE mt.asset_id = assets.asset_id
-              )
+              AND asset_id IN (SELECT asset_id FROM _tmp_moment_tag_map)
         """)
+        media_cursor.execute("DROP TABLE IF EXISTS temp._tmp_moment_tag_map")
         commit()
     except Exception as e:
         logger.warning(f"Could not update album backup in media_organizer.db: {e}")

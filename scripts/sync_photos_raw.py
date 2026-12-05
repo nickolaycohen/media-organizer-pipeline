@@ -1,6 +1,7 @@
 import sys
 import os
 import time
+import argparse
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 import sqlite3
 import logging
@@ -9,7 +10,7 @@ from utils.logger import setup_logger, close_logger
 
 MODULE_TAG = 'sync_photos_raw'
 
-def sync_metadata(logger):
+def sync_metadata(logger, force: bool = False):
     if not os.path.exists(APPLE_PHOTOS_DB_PATH):
         logger.error(f"Apple Photos database not found at {APPLE_PHOTOS_DB_PATH}")
         return
@@ -25,11 +26,12 @@ def sync_metadata(logger):
             logger.info(f"Connected to Media Organizer DB (Attempt {attempt}/{MAX_RETRIES}).")
 
             # Check db_updates.raw_synced flag
-            cursor_media.execute("SELECT raw_synced FROM db_updates ORDER BY id DESC LIMIT 1")
-            row = cursor_media.fetchone()
-            if row and row[0] == 1:
-                logger.info("Raw sync flag is already set. Skipping raw assets sync.")
-                return
+            if not force:
+                cursor_media.execute("SELECT raw_synced FROM db_updates ORDER BY id DESC LIMIT 1")
+                row = cursor_media.fetchone()
+                if row and row[0] == 1:
+                    logger.info("Raw sync flag is already set. Skipping raw assets sync (use --force to override).")
+                    return
 
             # Attach the Apple Photos database in read-only mode
             cursor_media.execute(f"ATTACH DATABASE 'file:{APPLE_PHOTOS_DB_PATH}?mode=ro' AS photos_db;")
@@ -131,12 +133,16 @@ def sync_metadata(logger):
                 logger.info("Closed connection to Media Organizer DB.")
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--force", action="store_true", help="Force raw sync even if raw_synced flag is set")
+    args = parser.parse_args()
+
     logger = setup_logger(LOG_PATH, MODULE_TAG)
     for handler in logger.handlers:
         handler.setFormatter(logging.Formatter('%(asctime)s [%(name)s:%(lineno)d] - %(levelname)s - %(message)s'))
 
     try:
-        sync_metadata(logger)
+        sync_metadata(logger, force=args.force)
         logger.info("Photos metadata sync completed successfully.")
     except Exception as e:
         logger.error(f"Sync failed: {e}")

@@ -1,3 +1,329 @@
+--  all asets with Umbrella and Subevent - 11/28/2026
+WITH org_moments AS (
+    SELECT
+        LOWER(TRIM(moa.album_name)) AS moment_key,
+        COALESCE(cm.moment_name, MAX(TRIM(moa.album_name))) AS organizer_moment_name,
+        MAX(COALESCE(cm.has_subevents, 0)) AS is_umbrella,
+        MAX(NULLIF(TRIM(cm.parent_moment_name), '')) AS parent_moment_name,
+        MAX(COALESCE(cm.manually_curated, 0)) AS manually_curated,
+        MAX(CASE WHEN moa.parent_folder_name = 'Published' THEN 1 ELSE 0 END) AS in_published,
+        MAX(CASE WHEN moa.parent_folder_name = 'Curated' THEN 1 ELSE 0 END) AS in_curated,
+        CASE
+            WHEN MAX(COALESCE(cm.has_subevents, 0)) = 1 THEN
+                COALESCE(NULLIF(TRIM(MAX(cm.memory_stage)), ''), 'M100') || ' (Umbrella)'
+            WHEN NULLIF(TRIM(MAX(cm.memory_stage)), '') IS NOT NULL THEN
+                TRIM(MAX(cm.memory_stage))
+            WHEN MAX(CASE WHEN moa.parent_folder_name = 'Published' THEN 1 ELSE 0 END) = 1 THEN 'M500'
+            WHEN MAX(CASE WHEN moa.parent_folder_name = 'Curated' THEN 1 ELSE 0 END) = 1 THEN 'M400'
+            WHEN MAX(CASE WHEN moa.parent_folder_name = 'ToBeCurated' THEN 1 ELSE 0 END) = 1 THEN 'M200'
+            ELSE 'M100'
+        END AS organizer_moment_status
+    FROM media_organizer_albums moa
+    LEFT JOIN curated_moments cm
+        ON LOWER(TRIM(cm.moment_name)) = LOWER(TRIM(moa.album_name))
+    WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
+      AND moa.is_folder = 0
+      AND LOWER(TRIM(COALESCE(moa.album_name, ''))) NOT IN (
+          '', 'ignore', 'skippublishing', 'topscore excluded', 'highrated assets'
+      )
+    GROUP BY LOWER(TRIM(moa.album_name))
+),
+org_asset_folders AS (
+    SELECT
+        moaa.asset_id,
+        GROUP_CONCAT(moa.full_path, ' | ') AS media_organizer_folders
+    FROM media_organizer_album_assets moaa
+    JOIN media_organizer_albums moa ON moa.album_pk = moaa.album_pk
+    WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
+      AND moa.is_folder = 0
+    GROUP BY moaa.asset_id
+),
+org_asset_candidates AS (
+    -- 1) Direct album membership in Media Organizer.photoslibrary
+    SELECT
+        moaa.asset_id,
+        om.organizer_moment_name,
+        om.organizer_moment_status,
+        om.moment_key,
+        om.is_umbrella,
+        om.parent_moment_name,
+        CASE moa.parent_folder_name
+            WHEN 'Published' THEN 1
+            WHEN 'Curated' THEN 2
+            WHEN 'ToBeCurated' THEN 3
+            WHEN 'Moments' THEN 4
+            WHEN 'Highrated assets' THEN 5
+            ELSE 6
+        END AS folder_rank
+    FROM media_organizer_album_assets moaa
+    JOIN media_organizer_albums moa ON moa.album_pk = moaa.album_pk
+    JOIN org_moments om ON om.moment_key = LOWER(TRIM(moa.album_name))
+    WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
+      AND moa.is_folder = 0
+
+    UNION ALL
+
+    -- 2) Unselected event assets belonging to an active/curated Media Organizer moment or subevent
+    SELECT
+        a.asset_id,
+        om.organizer_moment_name,
+        om.organizer_moment_status,
+        om.moment_key,
+        om.is_umbrella,
+        om.parent_moment_name,
+        7 AS folder_rank
+    FROM assets a
+    JOIN org_moments om ON om.moment_key = LOWER(TRIM(a.MomentsAlbumName))
+    LEFT JOIN organizer_asset_map oam ON oam.source_asset_id = a.asset_id
+    WHERE COALESCE(a.removed_from_source, 0) = 0
+      AND (
+          oam.organizer_asset_uuid IS NOT NULL
+          OR om.manually_curated = 1
+          OR om.in_curated = 1
+          OR om.in_published = 1
+      )
+),
+org_asset_best_moment AS (
+    SELECT
+        asset_id,
+        organizer_moment_name,
+        organizer_moment_status,
+        umbrella_event,
+        subevent
+    FROM (
+        SELECT
+            c.asset_id,
+            c.organizer_moment_name,
+            c.organizer_moment_status,
+            -- Umbrella Event: parent of the subevent OR the umbrella moment itself
+            MAX(
+                CASE
+                    WHEN c.is_umbrella = 1 THEN c.organizer_moment_name
+                    ELSE c.parent_moment_name
+                END
+            ) OVER (PARTITION BY c.asset_id) AS umbrella_event,
+            -- Subevent: child event linked to an umbrella parent
+            MAX(
+                CASE
+                    WHEN c.parent_moment_name IS NOT NULL THEN c.organizer_moment_name
+                    ELSE NULL
+                END
+            ) OVER (PARTITION BY c.asset_id) AS subevent,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.asset_id
+                ORDER BY
+                    -- Prefer specific child subevents over Umbrella parent events
+                    c.is_umbrella ASC,
+                    -- Prefer active MomentsAlbumName when re-assigned across subevents
+                    CASE WHEN LOWER(TRIM(COALESCE(a.MomentsAlbumName, ''))) = c.moment_key THEN 0 ELSE 1 END ASC,
+                    c.folder_rank ASC,
+                    c.organizer_moment_name ASC
+            ) AS rn
+        FROM org_asset_candidates c
+        LEFT JOIN assets a ON a.asset_id = c.asset_id
+    )
+    WHERE rn = 1
+)
+SELECT
+    -- v.asset_id,
+    COALESCE(
+        obm.umbrella_event,
+        CASE
+            WHEN cm_a.has_subevents = 1 THEN a.MomentsAlbumName
+            ELSE NULLIF(TRIM(cm_a.parent_moment_name), '')
+        END
+    ) AS umbrella_event,
+    oaf.media_organizer_folders,
+    obm.organizer_moment_status,
+    v.original_filename,
+    ROUND(v.score_normalized, 4) AS score_normalized,
+    v.date_created_utc,
+    v.month,
+    COALESCE(NULLIF(TRIM(a.resolved_camera_model), ''), a.carrier_device) AS device,
+    a.MomentsAlbumName AS moment_name,
+    COALESCE(
+        obm.subevent,
+        CASE
+            WHEN NULLIF(TRIM(cm_a.parent_moment_name), '') IS NOT NULL THEN a.MomentsAlbumName
+            ELSE NULL
+        END
+    ) AS subevent,
+    a.curated_album,
+    obm.organizer_moment_name,
+    oam.organizer_asset_uuid,
+    a.tags_metadata_json
+FROM ranked_assets_view v
+LEFT JOIN assets a ON a.asset_id = v.asset_id
+LEFT JOIN ZASSET z ON z.ZUUID = v.asset_id
+LEFT JOIN organizer_asset_map oam ON oam.source_asset_id = v.asset_id
+LEFT JOIN org_asset_folders oaf ON oaf.asset_id = v.asset_id
+LEFT JOIN org_asset_best_moment obm ON obm.asset_id = v.asset_id
+LEFT JOIN curated_moments cm_a ON LOWER(TRIM(cm_a.moment_name)) = LOWER(TRIM(a.MomentsAlbumName))
+WHERE COALESCE(z.ZTRASHEDSTATE, 0) = 0
+  AND COALESCE(a.removed_from_source, 0) = 0
+ORDER BY v.score_normalized DESC, v.date_created_utc ASC;
+
+
+-- all assets by normalized score - 11/27/2026
+WITH org_moments AS (
+    SELECT
+        LOWER(TRIM(moa.album_name)) AS moment_key,
+        COALESCE(cm.moment_name, MAX(TRIM(moa.album_name))) AS organizer_moment_name,
+        COALESCE(cm.has_subevents, 0) AS is_umbrella,
+        COALESCE(cm.manually_curated, 0) AS manually_curated,
+        MAX(CASE WHEN moa.parent_folder_name = 'Published' THEN 1 ELSE 0 END) AS in_published,
+        MAX(CASE WHEN moa.parent_folder_name = 'Curated' THEN 1 ELSE 0 END) AS in_curated,
+        CASE
+            WHEN COALESCE(cm.has_subevents, 0) = 1 THEN
+                COALESCE(NULLIF(TRIM(cm.memory_stage), ''), 'M100') || ' (Umbrella)'
+            WHEN NULLIF(TRIM(cm.memory_stage), '') IS NOT NULL THEN
+                TRIM(cm.memory_stage)
+            WHEN MAX(CASE WHEN moa.parent_folder_name = 'Published' THEN 1 ELSE 0 END) = 1 THEN 'M500'
+            WHEN MAX(CASE WHEN moa.parent_folder_name = 'Curated' THEN 1 ELSE 0 END) = 1 THEN 'M400'
+            WHEN MAX(CASE WHEN moa.parent_folder_name = 'ToBeCurated' THEN 1 ELSE 0 END) = 1 THEN 'M200'
+            ELSE 'M100'
+        END AS organizer_moment_status
+    FROM media_organizer_albums moa
+    LEFT JOIN curated_moments cm
+        ON LOWER(TRIM(cm.moment_name)) = LOWER(TRIM(moa.album_name))
+    WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
+      AND moa.is_folder = 0
+      AND LOWER(TRIM(COALESCE(moa.album_name, ''))) NOT IN (
+          '', 'ignore', 'skippublishing', 'topscore excluded', 'highrated assets'
+      )
+    GROUP BY LOWER(TRIM(moa.album_name))
+),
+org_asset_folders AS (
+    SELECT
+        moaa.asset_id,
+        GROUP_CONCAT(moa.full_path, ' | ') AS media_organizer_folders
+    FROM media_organizer_album_assets moaa
+    JOIN media_organizer_albums moa ON moa.album_pk = moaa.album_pk
+    WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
+      AND moa.is_folder = 0
+    GROUP BY moaa.asset_id
+),
+org_asset_candidates AS (
+    -- 1) Direct album membership in Media Organizer.photoslibrary
+    SELECT
+        moaa.asset_id,
+        om.organizer_moment_name,
+        om.organizer_moment_status,
+        om.moment_key,
+        om.is_umbrella,
+        CASE moa.parent_folder_name
+            WHEN 'Published' THEN 1
+            WHEN 'Curated' THEN 2
+            WHEN 'ToBeCurated' THEN 3
+            WHEN 'Moments' THEN 4
+            WHEN 'Highrated assets' THEN 5
+            ELSE 6
+        END AS folder_rank
+    FROM media_organizer_album_assets moaa
+    JOIN media_organizer_albums moa ON moa.album_pk = moaa.album_pk
+    JOIN org_moments om ON om.moment_key = LOWER(TRIM(moa.album_name))
+    WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
+      AND moa.is_folder = 0
+
+    UNION ALL
+
+    -- 2) Unselected event assets belonging to an active/curated Media Organizer moment or subevent
+    SELECT
+        a.asset_id,
+        om.organizer_moment_name,
+        om.organizer_moment_status,
+        om.moment_key,
+        om.is_umbrella,
+        7 AS folder_rank
+    FROM assets a
+    JOIN org_moments om ON om.moment_key = LOWER(TRIM(a.MomentsAlbumName))
+    LEFT JOIN organizer_asset_map oam ON oam.source_asset_id = a.asset_id
+    WHERE COALESCE(a.removed_from_source, 0) = 0
+      AND (
+          oam.organizer_asset_uuid IS NOT NULL
+          OR om.manually_curated = 1
+          OR om.in_curated = 1
+          OR om.in_published = 1
+      )
+),
+org_asset_best_moment AS (
+    SELECT
+        asset_id,
+        organizer_moment_name,
+        organizer_moment_status
+    FROM (
+        SELECT
+            c.asset_id,
+            c.organizer_moment_name,
+            c.organizer_moment_status,
+            ROW_NUMBER() OVER (
+                PARTITION BY c.asset_id
+                ORDER BY
+                    -- Prefer specific child subevents over Umbrella parent events
+                    c.is_umbrella ASC,
+                    -- Prefer active MomentsAlbumName when re-assigned across subevents
+                    CASE WHEN LOWER(TRIM(COALESCE(a.MomentsAlbumName, ''))) = c.moment_key THEN 0 ELSE 1 END ASC,
+                    c.folder_rank ASC,
+                    c.organizer_moment_name ASC
+            ) AS rn
+        FROM org_asset_candidates c
+        LEFT JOIN assets a ON a.asset_id = c.asset_id
+    )
+    WHERE rn = 1
+)
+SELECT
+    -- v.asset_id,
+    oaf.media_organizer_folders,
+    obm.organizer_moment_status,
+    v.original_filename,
+    ROUND(v.score_normalized, 4) AS score_normalized,
+    v.date_created_utc,
+    v.month,
+    COALESCE(NULLIF(TRIM(a.resolved_camera_model), ''), a.carrier_device) AS device,
+    a.MomentsAlbumName AS moment_name,
+    a.curated_album,
+    obm.organizer_moment_name,
+    oam.organizer_asset_uuid,
+    a.tags_metadata_json
+FROM ranked_assets_view v
+LEFT JOIN assets a ON a.asset_id = v.asset_id
+LEFT JOIN ZASSET z ON z.ZUUID = v.asset_id
+LEFT JOIN organizer_asset_map oam ON oam.source_asset_id = v.asset_id
+LEFT JOIN org_asset_folders oaf ON oaf.asset_id = v.asset_id
+LEFT JOIN org_asset_best_moment obm ON obm.asset_id = v.asset_id
+WHERE COALESCE(z.ZTRASHEDSTATE, 0) = 0
+  AND COALESCE(a.removed_from_source, 0) = 0
+ORDER BY v.score_normalized DESC, v.date_created_utc ASC;
+
+
+-- all assets by normalized score
+SELECT
+    v.asset_id,
+    v.original_filename,
+    ROUND(v.score_normalized, 4) AS score_normalized,
+    v.date_created_utc,
+    v.month,
+    COALESCE(NULLIF(TRIM(a.resolved_camera_model), ''), a.carrier_device) AS device,
+    a.MomentsAlbumName AS moment_name,
+    a.curated_album,
+    oam.organizer_asset_uuid,
+    (
+        SELECT GROUP_CONCAT(moa.full_path, ' | ')
+        FROM media_organizer_album_assets moaa
+        JOIN media_organizer_albums moa ON moa.album_pk = moaa.album_pk
+        WHERE moaa.asset_id = v.asset_id
+          AND COALESCE(moa.library_scope, 'all_media') = 'organizer'
+          AND moa.is_folder = 0
+    ) AS media_organizer_folders,
+    a.tags_metadata_json
+FROM ranked_assets_view v
+LEFT JOIN assets a ON a.asset_id = v.asset_id
+LEFT JOIN ZASSET z ON z.ZUUID = v.asset_id
+LEFT JOIN organizer_asset_map oam ON oam.source_asset_id = v.asset_id
+WHERE COALESCE(z.ZTRASHEDSTATE, 0) = 0
+  AND COALESCE(a.removed_from_source, 0) = 0
+ORDER BY v.score_normalized DESC, v.date_created_utc ASC;
+
 -- ============================================================================
 -- 🧹 ASSET CLEANUP: Bottom 2 Quartiles (Lowest 50%) Ordered by File Size
 -- ============================================================================

@@ -182,10 +182,12 @@ def check_apple_month_selection_album(cursor, month_str):
                     COALESCE(moa.asset_count, 0) AS raw_count
                 FROM media_organizer_albums moa
                 WHERE COALESCE(moa.is_folder, 0) = 0
+                  AND COALESCE(moa.library_scope, 'all_media') = 'all_media'
                   AND (
                       LOWER(TRIM(COALESCE(moa.parent_folder_name, ''))) = 'apple photos month selection'
                       OR LOWER(COALESCE(moa.full_path, '')) LIKE '%/apple photos month selection/%'
                   )
+                ORDER BY member_count DESC, moa.album_pk DESC
                 """
             )
             candidates = [
@@ -199,10 +201,12 @@ def check_apple_month_selection_album(cursor, month_str):
                 SELECT album_pk, album_name, COALESCE(asset_count, 0)
                 FROM media_organizer_albums
                 WHERE COALESCE(is_folder, 0) = 0
+                  AND COALESCE(library_scope, 'all_media') = 'all_media'
                   AND (
                       LOWER(TRIM(COALESCE(parent_folder_name, ''))) = 'apple photos month selection'
                       OR LOWER(COALESCE(full_path, '')) LIKE '%/apple photos month selection/%'
                   )
+                ORDER BY COALESCE(asset_count, 0) DESC, album_pk DESC
                 """
             )
             candidates = [(r[0], r[1], int(r[2] or 0)) for r in cursor.fetchall() if r[1]]

@@ -15,7 +15,9 @@ import json
 import re
 import socket
 import errno
+import fcntl
 import signal
+from contextlib import contextmanager
 import sqlite3
 from uuid import uuid4
 import time
@@ -329,6 +331,17 @@ def release_lock():
     except Exception as e:
         logger.warning(f"Failed to release lock file: {e}")
 
+@contextmanager
+def _flock_lock_file():
+    flock_path = f"{APPLE_PHOTOS_DB_LOCK_PATH}.flock"
+    os.makedirs(os.path.dirname(flock_path), exist_ok=True)
+    with open(flock_path, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
 def read_lock_file():
     if not os.path.exists(APPLE_PHOTOS_DB_LOCK_PATH):
         return None
@@ -338,7 +351,7 @@ def read_lock_file():
     except Exception:
         return None
 
-def write_lock_file(status, pid, started_at_utc=None, latest_successful_refresh_utc="—"):
+def write_lock_file(status, pid, started_at_utc=None, latest_successful_refresh_utc="—", operation=None):
     try:
         if started_at_utc and not started_at_utc.endswith(" UTC"):
             started_at_utc = f"{started_at_utc} UTC"
@@ -349,6 +362,8 @@ def write_lock_file(status, pid, started_at_utc=None, latest_successful_refresh_
             "host": socket.gethostname(),
             "latest_successful_refresh_utc": latest_successful_refresh_utc
         }
+        if operation:
+            lock_data["operation"] = operation
         with open(APPLE_PHOTOS_DB_LOCK_PATH, "w") as f:
             json.dump(lock_data, f, indent=2)
     except Exception as e:
@@ -361,44 +376,58 @@ def acquire_db_lock():
             _sleep_interruptible(3)
             continue
 
-        lock = read_lock_file()
-        last_refresh = "—"
-        
-        if lock:
-            last_refresh = lock.get("latest_successful_refresh_utc", "—")
-            status = lock.get("status")
-            lock_pid = lock.get("pid")
-            
-            if status in ["refreshing", "planner_active"]:
-                if is_pid_alive(lock_pid):
-                    logger.info(f"ℹ️ Database copy is currently locked by {status} (PID: {lock_pid}). Waiting for lock release...")
-                    _sleep_interruptible(10)
-                    continue
+        wait_msg = None
+        acquired = False
+        with _flock_lock_file():
+            lock = read_lock_file()
+            last_refresh = "—"
+
+            if lock:
+                last_refresh = lock.get("latest_successful_refresh_utc", "—")
+                status = lock.get("status")
+                lock_pid = lock.get("pid")
+
+                if status in ["refreshing", "planner_active"]:
+                    if is_pid_alive(lock_pid):
+                        wait_msg = f"ℹ️ Database copy is currently locked by {status} (PID: {lock_pid}). Waiting for lock release..."
+                    else:
+                        logger.warning(f"⚠️ Found stale {status} lock file from dead PID {lock_pid}. Overriding lock.")
+                        acquired = True
+                elif status == "executor_active" and lock_pid == os.getpid():
+                    # Already own the lock
+                    return
+                elif status == "executor_active" and is_pid_alive(lock_pid):
+                    wait_msg = f"ℹ️ Another executor holds the DB lock (PID: {lock_pid}). Waiting for lock release..."
                 else:
-                    logger.warning(f"⚠️ Found stale {status} lock file from dead PID {lock_pid}. Overriding lock.")
-            elif status == "executor_active" and lock_pid == os.getpid():
-                # Already own the lock
+                    acquired = True
+            else:
+                acquired = True
+
+            if acquired:
+                logger.info(f"🔐 Acquiring executor database lock (PID: {os.getpid()}).")
+                write_lock_file(
+                    status="executor_active",
+                    pid=os.getpid(),
+                    started_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    latest_successful_refresh_utc=last_refresh,
+                    operation="Pipeline Executor"
+                )
                 return
-        
-        # Lock is available, acquire it
-        logger.info(f"🔐 Acquiring executor database lock (PID: {os.getpid()}).")
-        write_lock_file(
-            status="executor_active",
-            pid=os.getpid(),
-            started_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
-            latest_successful_refresh_utc=last_refresh
-        )
-        break
+
+        if wait_msg:
+            logger.info(wait_msg)
+        _sleep_interruptible(10)
 
 def release_db_lock():
-    lock = read_lock_file()
-    if lock and lock.get("pid") == os.getpid() and lock.get("status") == "executor_active":
-        logger.info("🔓 Releasing executor database lock.")
-        write_lock_file(
-            status="available",
-            pid=None,
-            latest_successful_refresh_utc=lock.get("latest_successful_refresh_utc", "—")
-        )
+    with _flock_lock_file():
+        lock = read_lock_file()
+        if lock and lock.get("pid") == os.getpid() and lock.get("status") == "executor_active":
+            logger.info("🔓 Releasing executor database lock.")
+            write_lock_file(
+                status="available",
+                pid=None,
+                latest_successful_refresh_utc=lock.get("latest_successful_refresh_utc", "—")
+            )
 
 
 

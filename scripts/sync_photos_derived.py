@@ -148,7 +148,7 @@ def sync_assets(media_cursor, logger):
                 asset_id = excluded.asset_id,
                 aesthetic_score = excluded.aesthetic_score,
                 apple_favorite = excluded.apple_favorite,
-                MomentsAlbumName = excluded.MomentsAlbumName,
+                MomentsAlbumName = COALESCE(NULLIF(TRIM(assets.MomentsAlbumName), ''), excluded.MomentsAlbumName),
                 date_created_utc = excluded.date_created_utc,
                 imported_date_utc = excluded.imported_date_utc,
                 import_id = excluded.import_id,
@@ -161,7 +161,7 @@ def sync_assets(media_cursor, logger):
                OR COALESCE(apple_favorite, 0) IS NOT COALESCE(excluded.apple_favorite, 0)
                OR COALESCE(CAST(import_id AS TEXT), '') IS NOT COALESCE(CAST(excluded.import_id AS TEXT), '')
                OR COALESCE(date_created_utc, '') IS NOT COALESCE(excluded.date_created_utc, '')
-               OR COALESCE(MomentsAlbumName, '') IS NOT COALESCE(excluded.MomentsAlbumName, '')
+               OR (COALESCE(TRIM(assets.MomentsAlbumName), '') = '' AND COALESCE(TRIM(excluded.MomentsAlbumName), '') != '')
                OR COALESCE(apple_photos_monthly_selection, 0) IS NOT COALESCE(excluded.apple_photos_monthly_selection, 0)
                OR COALESCE(mobile_apple_photos_featured_photos, 0) IS NOT COALESCE(excluded.mobile_apple_photos_featured_photos, 0);
         """, assets_to_insert)
@@ -298,7 +298,7 @@ def sync_assets(media_cursor, logger):
                   AND LOWER(TRIM(COALESCE(moa.album_name, ''))) NOT IN ('ignore', 'skippublishing', 'topscore excluded', 'highrated assets')
             )
         """)
-        # Also preserve MomentsAlbumName for unselected / Highrated event assets tagged under a Media Organizer Moment
+        # Also preserve MomentsAlbumName for unselected / Highrated / DB-first event assets tagged under moment_tags
         media_cursor.execute("CREATE INDEX IF NOT EXISTS idx_moment_tags_asset_id ON moment_tags(asset_id, id DESC)")
         media_cursor.execute("DROP TABLE IF EXISTS temp._tmp_moment_tag_map")
         media_cursor.execute("""
@@ -311,12 +311,6 @@ def sync_assets(media_cursor, logger):
                     ROW_NUMBER() OVER (PARTITION BY mt.asset_id ORDER BY mt.id DESC) AS rn
                 FROM moment_tags mt
                 WHERE TRIM(COALESCE(mt.moment_name, '')) != ''
-                  AND EXISTS (
-                      SELECT 1 FROM media_organizer_albums moa
-                      WHERE COALESCE(moa.library_scope, 'all_media') = 'organizer'
-                        AND moa.is_folder = 0
-                        AND LOWER(TRIM(moa.album_name)) = LOWER(TRIM(mt.moment_name))
-                  )
             )
             WHERE rn = 1
         """)

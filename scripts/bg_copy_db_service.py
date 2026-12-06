@@ -246,7 +246,8 @@ def main():
                     ("0.1 Storage Manager Migrations", ["storage_manager_main.py", "--migrate"]),
                     ("0.2 Sync Raw Assets", ["sync_photos_raw.py", "--force"]),
                     ("0.3 Sync Derived Metadata", ["sync_photos_derived.py", "--force"]),
-                    ("0.4 Generate Month Batches", ["generate_month_batches.py"])
+                    ("0.4 Generate Month Batches", ["generate_month_batches.py"]),
+                    ("0.5 Harvest Organizer AI (People & Featured)", ["harvest_organizer_ai.py"])
                 ]
 
                 success = True

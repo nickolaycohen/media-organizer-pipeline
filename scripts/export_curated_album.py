@@ -17,14 +17,14 @@ as_logger = setup_logger(APPLE_SCRIPT_LOG_PATH, "applescript_worker", include_co
 def run_applescript(moment_name, dest_dir):
     applescript_code = f'''
     property topFolderName : "Media Organizer on LaCie"
-    property midFolderName : "Curated"
+    property candidateMidFolderNames : {{"Featured", "Curated", "Published"}}
 
     on run argv
         set albumName to item 1 of argv
         set destinationFolderPath to item 2 of argv
         
         tell application "Photos"
-            -- Find Top Folder
+            -- Find optional Top Folder (present in All-Media library, absent in Media Organizer library)
             set topFolder to missing value
             repeat with f in folders
                 if name of f is equal to topFolderName then
@@ -32,34 +32,47 @@ def run_applescript(moment_name, dest_dir):
                     exit repeat
                 end if
             end repeat
-            if topFolder is missing value then
-                return "ERROR: Top folder not found"
-            end if
             
-            -- Find Mid Folder
-            set midFolder to missing value
-            repeat with f in folders of topFolder
-                if name of f is equal to midFolderName then
-                    set midFolder to f
+            -- Search candidate parent folders ("Featured", "Curated", "Published")
+            -- checking inside topFolder (if present) as well as at root level
+            set targetAlbum to missing value
+            set matchedFolderName to ""
+            repeat with midName in candidateMidFolderNames
+                set midNameStr to midName as string
+                set candidateMids to {{}}
+                if topFolder is not missing value then
+                    repeat with f in folders of topFolder
+                        if name of f is equal to midNameStr then
+                            copy f to end of candidateMids
+                        end if
+                    end repeat
+                end if
+                repeat with f in folders
+                    if name of f is equal to midNameStr then
+                        copy f to end of candidateMids
+                    end if
+                end repeat
+                repeat with midFolderItem in candidateMids
+                    set midFolder to contents of midFolderItem
+                    if exists album albumName of midFolder then
+                        set targetAlbum to album albumName of midFolder
+                        set matchedFolderName to midNameStr
+                        exit repeat
+                    else if exists folder albumName of midFolder then
+                        set nestedFolder to folder albumName of midFolder
+                        if exists album albumName of nestedFolder then
+                            set targetAlbum to album albumName of nestedFolder
+                            set matchedFolderName to midNameStr
+                            exit repeat
+                        end if
+                    end if
+                end repeat
+                if targetAlbum is not missing value then
                     exit repeat
                 end if
             end repeat
-            if midFolder is missing value then
-                return "ERROR: Mid folder Curated not found"
-            end if
-            
-            -- Find Album (check flat album first, then check folder of the same name)
-            set targetAlbum to missing value
-            if exists album albumName of midFolder then
-                set targetAlbum to album albumName of midFolder
-            else if exists folder albumName of midFolder then
-                set nestedFolder to folder albumName of midFolder
-                if exists album albumName of nestedFolder then
-                    set targetAlbum to album albumName of nestedFolder
-                end if
-            end if
             if targetAlbum is missing value then
-                return "ERROR: Album not found"
+                return "ERROR: Album '" & albumName & "' not found under Featured, Curated, or Published"
             end if
             
             set mediaItems to media items of targetAlbum
@@ -72,7 +85,7 @@ def run_applescript(moment_name, dest_dir):
             do shell script "mkdir -p " & quoted form of destinationFolderPath
             set destFolder to POSIX file destinationFolderPath as alias
             
-            set results to {{}}
+            set results to {{"MATCHED_FOLDER|" & matchedFolderName}}
             set itemsToExport to {{}}
             
             repeat with thisItem in mediaItems
@@ -155,6 +168,10 @@ def main():
 
     # Parse exported asset IDs and filenames
     lines = [line.strip() for line in result.split("\n") if line.strip()]
+    matched_folder = ""
+    if lines and lines[0].startswith("MATCHED_FOLDER|"):
+        matched_folder = lines[0].split("|", 1)[1].strip()
+        lines = lines[1:]
     raw_asset_ids = []
     raw_expected_filenames = []
     for line in lines:
@@ -164,6 +181,22 @@ def main():
             uuid = rid.split("/")[0]
             raw_asset_ids.append(uuid)
             raw_expected_filenames.append(fname)
+
+    # Map organizer_asset_uuid (from Media Organizer.photoslibrary) back to source_asset_id
+    if raw_asset_ids and os.path.exists(MEDIA_ORGANIZER_DB_PATH):
+        try:
+            conn_map = sqlite3.connect(f"file:{MEDIA_ORGANIZER_DB_PATH}?mode=ro", uri=True)
+            c_map = conn_map.cursor()
+            c_map.execute("""
+                SELECT UPPER(organizer_asset_uuid), source_asset_id
+                FROM organizer_asset_map
+                WHERE organizer_asset_uuid IS NOT NULL AND source_asset_id IS NOT NULL
+            """)
+            org_to_src = {r[0]: r[1] for r in c_map.fetchall()}
+            conn_map.close()
+            raw_asset_ids = [org_to_src.get(uid.upper(), uid) for uid in raw_asset_ids]
+        except Exception as e:
+            logger.warning(f"Could not map organizer_asset_uuid to source_asset_id: {e}")
 
     # Filter out assets in SkipPublishing or Ignore albums
     skipped_uuids = get_skipped_publishing_uuids()
@@ -234,15 +267,27 @@ def main():
             """, [(moment_name, sid) for sid in skipped_uuids])
 
         # 5. Update curated_moments tracking
-        cursor.execute("""
-            INSERT INTO curated_moments (moment_name, curated_count, photos_curated_exists, last_curated_sync, memory_stage)
-            VALUES (?, ?, 1, datetime('now'), 'M400')
-            ON CONFLICT(moment_name) DO UPDATE SET
-                curated_count = excluded.curated_count,
-                photos_curated_exists = 1,
-                last_curated_sync = excluded.last_curated_sync,
-                memory_stage = CASE WHEN memory_stage IN ('M500', 'M450') THEN memory_stage ELSE 'M400' END
-        """, (moment_name, len(asset_ids)))
+        if matched_folder.lower() == "featured":
+            cursor.execute("""
+                INSERT INTO curated_moments (moment_name, curated_count, photos_curated_exists, last_curated_sync, memory_stage, pipeline_version)
+                VALUES (?, ?, 1, datetime('now'), 'M400', 'v4')
+                ON CONFLICT(moment_name) DO UPDATE SET
+                    curated_count = excluded.curated_count,
+                    photos_curated_exists = 1,
+                    last_curated_sync = excluded.last_curated_sync,
+                    memory_stage = CASE WHEN memory_stage IN ('M500', 'M450') THEN memory_stage ELSE 'M400' END,
+                    pipeline_version = COALESCE(NULLIF(TRIM(pipeline_version), ''), 'v4')
+            """, (moment_name, len(asset_ids)))
+        else:
+            cursor.execute("""
+                INSERT INTO curated_moments (moment_name, curated_count, photos_curated_exists, last_curated_sync, memory_stage)
+                VALUES (?, ?, 1, datetime('now'), 'M400')
+                ON CONFLICT(moment_name) DO UPDATE SET
+                    curated_count = excluded.curated_count,
+                    photos_curated_exists = 1,
+                    last_curated_sync = excluded.last_curated_sync,
+                    memory_stage = CASE WHEN memory_stage IN ('M500', 'M450') THEN memory_stage ELSE 'M400' END
+            """, (moment_name, len(asset_ids)))
 
         conn.commit()
         logger.info("✅ Database records updated successfully.")

@@ -139,35 +139,183 @@ def get_target_threshold(conn: sqlite3.Connection, explicit_threshold: float | N
     return 0.5315
 
 
+def ensure_dedup_merge_audit_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS asset_dedup_merges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_asset_id TEXT NOT NULL,
+            keeper_asset_id TEXT NOT NULL,
+            source_origin TEXT NOT NULL,
+            transferred_flags_json TEXT NOT NULL,
+            merged_at_utc TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+
+
+def extract_enrichment_flags(m: dict) -> list[str]:
+    """Return human-readable enrichment labels active on an asset dict."""
+    flags: list[str] = []
+    if m.get("is_published"):
+        flags.append("Published")
+    if m.get("organizer_featured"):
+        flags.append("Organizer Featured")
+    if m.get("apple_featured"):
+        flags.append("Apple Featured")
+    if m.get("google_favorite"):
+        flags.append("Google AI Fav")
+    if m.get("apple_favorite"):
+        flags.append("Apple Fav")
+    if m.get("apple_monthly_selection"):
+        flags.append("Monthly Sel")
+    if int(m.get("tag_count") or 0) > 0:
+        flags.append("Tagged")
+    return flags
+
+
+def rollup_enrichment_to_keeper(
+    cur: sqlite3.Cursor,
+    source_asset_id: str,
+    keeper_asset_id: str,
+    source_origin: str = "mode_m_dedup",
+) -> list[str]:
+    """Transfer enrichment flags, max aesthetic score, and moment_tags from a duplicate copy onto its keeper."""
+    if not source_asset_id or not keeper_asset_id or source_asset_id == keeper_asset_id:
+        return []
+
+    ensure_dedup_merge_audit_table(cur.connection)
+    try:
+        asset_cols = {r[1] for r in cur.execute("PRAGMA table_info(assets)").fetchall()}
+    except sqlite3.Error:
+        asset_cols = set()
+    if "asset_id" not in asset_cols:
+        return []
+
+    flag_col_labels = [
+        ("google_favorite", "Google AI Fav"),
+        ("apple_favorite", "Apple Fav"),
+        ("mobile_apple_photos_featured_photos", "Apple Featured"),
+        ("apple_photos_monthly_selection", "Monthly Sel"),
+        ("organizer_featured", "Organizer Featured"),
+    ]
+    present_flag_cols = [(c, lbl) for c, lbl in flag_col_labels if c in asset_cols]
+    has_aes = "aesthetic_score" in asset_cols
+    sel_cols = [c for c, _ in present_flag_cols] + (["aesthetic_score"] if has_aes else [])
+
+    transferred: list[str] = []
+    if sel_cols:
+        col_sql = ", ".join(sel_cols)
+        src_row = cur.execute(
+            f"SELECT {col_sql} FROM assets WHERE asset_id = ? LIMIT 1",
+            (source_asset_id,),
+        ).fetchone()
+        kpr_row = cur.execute(
+            f"SELECT {col_sql} FROM assets WHERE asset_id = ? LIMIT 1",
+            (keeper_asset_id,),
+        ).fetchone()
+        if src_row and kpr_row:
+            updates: list[str] = []
+            params: list = []
+            for idx, (col_name, label) in enumerate(present_flag_cols):
+                s_val = int(src_row[idx] or 0)
+                k_val = int(kpr_row[idx] or 0)
+                if s_val > k_val:
+                    updates.append(f"{col_name} = ?")
+                    params.append(s_val)
+                    transferred.append(label)
+            if has_aes:
+                aes_idx = len(present_flag_cols)
+                s_aes = float(src_row[aes_idx] or 0.0)
+                k_aes = float(kpr_row[aes_idx] or 0.0)
+                if s_aes > k_aes:
+                    updates.append("aesthetic_score = ?")
+                    params.append(s_aes)
+                    transferred.append("Aesthetic Score")
+            if updates:
+                if "updated_at_utc" in asset_cols:
+                    updates.append("updated_at_utc = datetime('now')")
+                params.append(keeper_asset_id)
+                cur.execute(
+                    f"UPDATE assets SET {', '.join(updates)} WHERE asset_id = ?",
+                    params,
+                )
+
+    try:
+        has_mt = cur.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='moment_tags' LIMIT 1"
+        ).fetchone()
+        if has_mt:
+            before_changes = cur.connection.total_changes
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO moment_tags
+                    (moment_name, asset_id, category, tag_value, include_in_name, session_id, updated_at_utc)
+                SELECT moment_name, ?, category, tag_value, include_in_name, session_id, datetime('now')
+                FROM moment_tags
+                WHERE asset_id = ?
+                """,
+                (keeper_asset_id, source_asset_id),
+            )
+            if cur.connection.total_changes > before_changes:
+                transferred.append("Asset Tags")
+    except sqlite3.Error:
+        pass
+
+    if transferred:
+        cur.execute(
+            """
+            INSERT INTO asset_dedup_merges
+                (source_asset_id, keeper_asset_id, source_origin, transferred_flags_json)
+            VALUES (?, ?, ?, ?)
+            """,
+            (source_asset_id, keeper_asset_id, source_origin, json.dumps(transferred)),
+        )
+    return transferred
+
+
 def select_keeper_for_group(members: list[dict], target_threshold: float) -> dict:
     """
     Picks the single canonical keeper from a connected group of duplicate assets:
-      1. Already assigned to a valid Moment album (not Ignore/SkipPublishing/TopScore Excluded)
-      2. Above curation threshold (so we never drop a high-rank memory in favor of a sub-threshold duplicate)
-      3. Higher pixel area (with 5% bucket tolerance)
-      4. Preferred archival extension (HEIC > DNG/RAW > PNG > JPG/JPEG; MP4 > MOV)
-      5. Larger byte size (prefer higher bitrate / uncompressed within same format)
-      6. Higher AI score, clean filename (no duplicate copy suffix), apple/google favorite
+      1. Already published or organizer-featured (hard-protect references)
+      2. Already assigned to a valid Moment album (not Ignore/SkipPublishing/TopScore Excluded)
+      3. Preferred archival format / media kind (HEIC & still photo over video/derivatives)
+      4. Above curation threshold (so we never drop a high-rank memory in favor of a sub-threshold duplicate)
+      5. Higher pixel area (with ~5% bucket tolerance), format priority, and byte size
+      6. Enrichment signals (Apple Featured, Google AI Favorite, Apple Favorite, Monthly Selection, DB Tags)
+      7. Higher AI score, clean filename (no duplicate copy suffix), deterministic asset_id tie-breaker
     """
     def rank_key(m: dict):
         mom = (m.get("moment") or "").strip()
+        is_protected = 1 if (m.get("is_published") or m.get("organizer_featured")) else 0
         is_assigned = 1 if mom and mom.lower() not in EXCLUDED_ALBUM_NAMES else 0
-        above_thresh = 1 if m["score"] > target_threshold else 0
-        pixels = (m["width"] or 0) * (m["height"] or 0)
-        # Bucket resolutions by ~5% to keep HEIC vs JPG comparison clean
+        ext = (m.get("ext") or "").lower()
+        is_heic = 1 if ext in ("heic", "heif") else 0
+        is_still_photo = 1 if int(m.get("kind") or 0) == 0 else 0
+        above_thresh = 1 if float(m.get("score") or 0.0) > target_threshold else 0
+        pixels = (m.get("width") or 0) * (m.get("height") or 0)
         pixel_bucket = int(pixels // 100000)
-        ext_prio = EXTENSION_PRIORITY.get(m["ext"], 99)
-        clean_name = 0 if has_copy_suffix(m["filename"]) else 1
-        fav = 1 if (m.get("apple_favorite") or m.get("google_favorite")) else 0
+        ext_prio = EXTENSION_PRIORITY.get(ext, 99)
+        clean_name = 0 if has_copy_suffix(m.get("filename") or "") else 1
+        enrichment_score = (
+            (4 if m.get("apple_featured") else 0)
+            + (3 if m.get("google_favorite") else 0)
+            + (3 if m.get("apple_favorite") else 0)
+            + (2 if m.get("apple_monthly_selection") else 0)
+            + (1 if int(m.get("tag_count") or 0) > 0 else 0)
+        )
         return (
+            is_protected,
             is_assigned,
+            is_heic,
+            is_still_photo,
             above_thresh,
             pixel_bucket,
             -ext_prio,
-            m["size"],
-            round(m["score"], 4),
+            int(m.get("size") or 0),
+            enrichment_score,
+            round(float(m.get("score") or 0.0), 4),
             clean_name,
-            fav,
             m["asset_id"],
         )
 
@@ -263,6 +411,14 @@ def analyze_unassigned_duplicates(
 
     date_list = sorted(candidate_dates)
     placeholders = ",".join(["?"] * len(date_list))
+    try:
+        ast_cols = {r[1] for r in cur.execute("PRAGMA table_info(assets)").fetchall()}
+    except sqlite3.Error:
+        ast_cols = set()
+    org_feat_expr = "COALESCE(ast.organizer_featured, 0)" if "organizer_featured" in ast_cols else "0"
+    apple_feat_expr = "COALESCE(ast.mobile_apple_photos_featured_photos, 0)" if "mobile_apple_photos_featured_photos" in ast_cols else "0"
+    monthly_sel_expr = "COALESCE(ast.apple_photos_monthly_selection, 0)" if "apple_photos_monthly_selection" in ast_cols else "0"
+
     pool_rows = cur.execute(
         f"""
         SELECT za.ZUUID,
@@ -279,7 +435,11 @@ def analyze_unassigned_duplicates(
                COALESCE(v.score_normalized, ast.aesthetic_score, 0.0),
                COALESCE(ast.apple_favorite, 0),
                COALESCE(ast.google_favorite, 0),
-               COALESCE(ast.month, '')
+               COALESCE(ast.month, ''),
+               COALESCE(za.ZFAVORITE, 0),
+               {apple_feat_expr},
+               {monthly_sel_expr},
+               {org_feat_expr}
         FROM ZASSET za
         LEFT JOIN ZADDITIONALASSETATTRIBUTES aaa ON aaa.Z_PK = za.ZADDITIONALATTRIBUTES
         LEFT JOIN assets ast ON ast.asset_id = za.ZUUID
@@ -289,6 +449,32 @@ def analyze_unassigned_duplicates(
         """,
         tuple(date_list),
     ).fetchall()
+
+    published_aids: set[str] = set()
+    tag_counts_by_aid: dict[str, int] = {}
+    pool_aid_list = [r[0] for r in pool_rows if r[0] and r[0] not in excluded_aids]
+    if pool_aid_list:
+        for i in range(0, len(pool_aid_list), 450):
+            ch = pool_aid_list[i : i + 450]
+            ph_c = ",".join(["?"] * len(ch))
+            try:
+                for (p_aid,) in cur.execute(
+                    f"SELECT DISTINCT asset_uuid FROM publications WHERE asset_uuid IN ({ph_c})",
+                    tuple(ch),
+                ).fetchall():
+                    if p_aid:
+                        published_aids.add(p_aid)
+            except sqlite3.Error:
+                pass
+            try:
+                for t_aid, t_cnt in cur.execute(
+                    f"SELECT asset_id, COUNT(*) FROM moment_tags WHERE asset_id IN ({ph_c}) GROUP BY asset_id",
+                    tuple(ch),
+                ).fetchall():
+                    if t_aid:
+                        tag_counts_by_aid[t_aid] = int(t_cnt or 0)
+            except sqlite3.Error:
+                pass
 
     pool_map: dict[str, dict] = {}
     by_date_kind: dict[tuple[str, int], list[dict]] = {}
@@ -312,9 +498,14 @@ def analyze_unassigned_duplicates(
             "unix_ts": float(row[9] or 0.0),
             "moment": row[10] or "",
             "score": float(row[11] or 0.0),
-            "apple_favorite": int(row[12] or 0),
+            "apple_favorite": 1 if (int(row[12] or 0) or int(row[15] or 0)) else 0,
             "google_favorite": int(row[13] or 0),
             "month": row[14] or (dt[:7] if len(dt) >= 7 else ""),
+            "apple_featured": int(row[16] or 0),
+            "apple_monthly_selection": int(row[17] or 0),
+            "organizer_featured": int(row[18] or 0),
+            "is_published": 1 if aid in published_aids else 0,
+            "tag_count": tag_counts_by_aid.get(aid, 0),
             "stem": normalize_filename_stem(fn),
             "ext": os.path.splitext(fn.lower())[1].lstrip("."),
         }
@@ -479,6 +670,7 @@ def analyze_unassigned_duplicates(
                     "duplicate_resolution": f"{m['width']}x{m['height']}" if m["width"] and m["height"] else "—",
                     "duplicate_date": m["date_utc"],
                     "duplicate_month": m["month"],
+                    "duplicate_enrichment_flags": extract_enrichment_flags(m),
                     "keeper_asset_id": keeper_id,
                     "keeper_filename": keeper["filename"],
                     "keeper_ext": keeper["ext"].upper(),
@@ -488,6 +680,7 @@ def analyze_unassigned_duplicates(
                     "keeper_resolution": f"{keeper['width']}x{keeper['height']}" if keeper["width"] and keeper["height"] else "—",
                     "keeper_date": keeper["date_utc"],
                     "keeper_moment": keeper["moment"] if keeper_assigned else None,
+                    "keeper_enrichment_flags": extract_enrichment_flags(keeper),
                     "match_tier": em["match_tier"],
                     "hamming_distance": em["hamming_distance"],
                     "similarity_pct": em["similarity_pct"],
@@ -580,7 +773,11 @@ def _add_ids_to_photos_ignore_via_applescript(asset_ids: list[str], batch_size: 
     return total_added, errors
 
 
-def apply_ignore_to_assets(asset_ids: list[str], db_path: str = MEDIA_ORGANIZER_DB_PATH) -> dict:
+def apply_ignore_to_assets(
+    asset_ids: list[str],
+    db_path: str = MEDIA_ORGANIZER_DB_PATH,
+    keeper_map: dict[str, str] | None = None,
+) -> dict:
     clean_ids = []
     seen = set()
     for aid in asset_ids:
@@ -590,13 +787,35 @@ def apply_ignore_to_assets(asset_ids: list[str], db_path: str = MEDIA_ORGANIZER_
             clean_ids.append(s)
 
     if not clean_ids:
-        return {"ok": True, "requested": 0, "photos_added": 0, "db_updated": 0, "errors": []}
+        return {"ok": True, "requested": 0, "photos_added": 0, "db_updated": 0, "enrichment_transfers": 0, "errors": []}
+
+    resolved_keeper_map = dict(keeper_map or {})
+    if keeper_map is None:
+        try:
+            analysis = analyze_unassigned_duplicates(db_path=db_path, use_phash=True)
+            for d in analysis.get("duplicates", []):
+                did = d.get("duplicate_asset_id")
+                kid = d.get("keeper_asset_id")
+                if did and kid:
+                    resolved_keeper_map[did] = kid
+        except Exception as e:
+            logger.warning(f"Could not auto-resolve keeper_map prior to enrichment roll-up: {e}")
 
     photos_added, errors = _add_ids_to_photos_ignore_via_applescript(clean_ids)
 
     conn = sqlite3.connect(db_path, timeout=30)
     conn.execute("PRAGMA busy_timeout = 30000")
     cur = conn.cursor()
+
+    enrichment_transfer_details: list[dict] = []
+    for aid in clean_ids:
+        kid = resolved_keeper_map.get(aid)
+        if kid and kid != aid:
+            transferred = rollup_enrichment_to_keeper(cur, aid, kid, source_origin="mode_m_dedup")
+            if transferred:
+                enrichment_transfer_details.append(
+                    {"source_asset_id": aid, "keeper_asset_id": kid, "transferred": transferred}
+                )
 
     # Locate Moments/Ignore (preferred) or ToBeCurated/Ignore album_pk in local replica
     alb_row = cur.execute(
@@ -661,13 +880,15 @@ def apply_ignore_to_assets(asset_ids: list[str], db_path: str = MEDIA_ORGANIZER_
 
     logger.info(
         f"🚫 Intake Dedup added {len(clean_ids)} duplicate(s) to Ignore ({ignore_path}): "
-        f"Photos={photos_added}, DB={db_inserted}"
+        f"Photos={photos_added}, DB={db_inserted}, EnrichmentTransfers={len(enrichment_transfer_details)}"
     )
     return {
         "ok": len(errors) == 0,
         "requested": len(clean_ids),
         "photos_added": photos_added,
         "db_updated": db_inserted,
+        "enrichment_transfers": len(enrichment_transfer_details),
+        "enrichment_transfer_details": enrichment_transfer_details,
         "ignore_album_path": ignore_path,
         "errors": errors,
     }
@@ -698,7 +919,12 @@ def main():
     apply_res = None
     if args.apply and analysis["duplicates"]:
         dup_ids = [d["duplicate_asset_id"] for d in analysis["duplicates"]]
-        apply_res = apply_ignore_to_assets(dup_ids)
+        k_map = {
+            d["duplicate_asset_id"]: d["keeper_asset_id"]
+            for d in analysis["duplicates"]
+            if d.get("duplicate_asset_id") and d.get("keeper_asset_id")
+        }
+        apply_res = apply_ignore_to_assets(dup_ids, keeper_map=k_map)
 
     payload = {**analysis, "apply_result": apply_res}
 

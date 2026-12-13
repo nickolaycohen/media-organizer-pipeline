@@ -351,8 +351,24 @@ class LibraryIndex:
         conn = sqlite3.connect(self.db_path)
         cursor = conn.cursor()
 
-        # Query ZASSET, ZADDITIONALASSETATTRIBUTES, and assets table for MomentsAlbumName
-        query = """
+        # Query ZASSET, ZADDITIONALASSETATTRIBUTES, and assets table for MomentsAlbumName + enrichment flags
+        try:
+            ast_cols = {r[1] for r in cursor.execute("PRAGMA table_info(assets)").fetchall()}
+        except sqlite3.Error:
+            ast_cols = set()
+        try:
+            za_cols = {r[1] for r in cursor.execute("PRAGMA table_info(ZASSET)").fetchall()}
+        except sqlite3.Error:
+            za_cols = set()
+
+        zfav_expr = "COALESCE(a.ZFAVORITE, 0)" if "ZFAVORITE" in za_cols else "0"
+        afav_expr = "COALESCE(ast.apple_favorite, 0)" if "apple_favorite" in ast_cols else "0"
+        gfav_expr = "COALESCE(ast.google_favorite, 0)" if "google_favorite" in ast_cols else "0"
+        afeat_expr = "COALESCE(ast.mobile_apple_photos_featured_photos, 0)" if "mobile_apple_photos_featured_photos" in ast_cols else "0"
+        msel_expr = "COALESCE(ast.apple_photos_monthly_selection, 0)" if "apple_photos_monthly_selection" in ast_cols else "0"
+        ofeat_expr = "COALESCE(ast.organizer_featured, 0)" if "organizer_featured" in ast_cols else "0"
+
+        query = f"""
             SELECT 
                 aaa.ZORIGINALFILESIZE, 
                 aaa.ZORIGINALFILENAME, 
@@ -361,7 +377,13 @@ class LibraryIndex:
                 a.ZDIRECTORY,
                 datetime(a.ZDATECREATED + 978307200, 'unixepoch') AS date_created,
                 (a.ZDATECREATED + 978307200) AS unix_ts,
-                ast.MomentsAlbumName
+                ast.MomentsAlbumName,
+                {zfav_expr} AS zfav,
+                {afav_expr} AS afav,
+                {gfav_expr} AS gfav,
+                {afeat_expr} AS afeat,
+                {msel_expr} AS msel,
+                {ofeat_expr} AS ofeat
             FROM ZASSET a 
             JOIN ZADDITIONALASSETATTRIBUTES aaa ON aaa.ZASSET = a.Z_PK
             LEFT JOIN assets ast ON ast.asset_id = a.ZUUID
@@ -370,7 +392,24 @@ class LibraryIndex:
         rows = cursor.fetchall()
         self.total_assets = len(rows)
 
-        for sz, orig_name, cur_name, uuid, zdir, dt, unix_ts, moment_name in rows:
+        for sz, orig_name, cur_name, uuid, zdir, dt, unix_ts, moment_name, zfav, afav, gfav, afeat, msel, ofeat in rows:
+            is_apple_fav = bool(int(zfav or 0) or int(afav or 0))
+            is_google_fav = bool(int(gfav or 0))
+            is_apple_feat = bool(int(afeat or 0))
+            is_monthly_sel = bool(int(msel or 0))
+            is_org_feat = bool(int(ofeat or 0))
+            enrichment_flags: list[str] = []
+            if is_org_feat:
+                enrichment_flags.append("Organizer Featured")
+            if is_apple_feat:
+                enrichment_flags.append("Apple Featured")
+            if is_google_fav:
+                enrichment_flags.append("Google AI Fav")
+            if is_apple_fav:
+                enrichment_flags.append("Apple Fav")
+            if is_monthly_sel:
+                enrichment_flags.append("Monthly Sel")
+
             entry = {
                 "uuid": uuid,
                 "original_filename": orig_name or cur_name,
@@ -379,7 +418,13 @@ class LibraryIndex:
                 "date_created": dt,
                 "unix_ts": unix_ts,
                 "sz": sz or 0,
-                "moment_name": moment_name
+                "moment_name": moment_name,
+                "apple_favorite": 1 if is_apple_fav else 0,
+                "google_favorite": 1 if is_google_fav else 0,
+                "apple_featured": 1 if is_apple_feat else 0,
+                "apple_monthly_selection": 1 if is_monthly_sel else 0,
+                "organizer_featured": 1 if is_org_feat else 0,
+                "enrichment_flags": enrichment_flags,
             }
             fname = orig_name or cur_name or ''
 
@@ -490,10 +535,26 @@ class LibraryIndex:
         visual_meta = {
             "matched_asset_uuid": None,
             "matched_moment_name": None,
+            "matched_enrichment_flags": [],
             "visual_similarity_score": None,
             "hamming_distance": None,
             "perceptual_hash": None
         }
+
+        def _annotate_match_reason(matched_entry, base_reason: str) -> str:
+            if matched_entry:
+                visual_meta["matched_asset_uuid"] = matched_entry.get("uuid")
+                if matched_entry.get("moment_name"):
+                    visual_meta["matched_moment_name"] = matched_entry["moment_name"]
+                eflags = list(matched_entry.get("enrichment_flags") or [])
+                visual_meta["matched_enrichment_flags"] = eflags
+                if visual_meta.get("matched_moment_name"):
+                    base_reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+                if eflags:
+                    base_reason += f" [Enriched: {', '.join(eflags)}]"
+            elif visual_meta.get("matched_moment_name"):
+                base_reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+            return base_reason
 
         # Extract capture date / timestamp from EXIF or fallback to path/filename
         exif_ymd, exif_ts = extract_exif_data(file_path)
@@ -549,14 +610,12 @@ class LibraryIndex:
         key_name = (file_size, fname_lower)
         if key_name in self.size_name_map:
             matched = self.size_name_map[key_name]
-            visual_meta["matched_asset_uuid"] = matched["uuid"]
-            if matched.get("moment_name"):
-                visual_meta["matched_moment_name"] = matched["moment_name"]
             visual_meta["visual_similarity_score"] = 100.0
             visual_meta["hamming_distance"] = 0
-            reason = f"Exact byte match ({format_size(file_size)}) and filename ({matched['original_filename']}) match All-Media asset {matched['uuid']}"
-            if visual_meta.get("matched_moment_name"):
-                reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+            reason = _annotate_match_reason(
+                matched,
+                f"Exact byte match ({format_size(file_size)}) and filename ({matched['original_filename']}) match All-Media asset {matched['uuid']}",
+            )
             return "duplicate", "identical", reason, matched, visual_meta
 
         if candidate_dates:
@@ -564,14 +623,12 @@ class LibraryIndex:
                 key_date = (file_size, d_chk)
                 if key_date in self.size_date_map:
                     matched = self.size_date_map[key_date]
-                    visual_meta["matched_asset_uuid"] = matched["uuid"]
-                    if matched.get("moment_name"):
-                        visual_meta["matched_moment_name"] = matched["moment_name"]
                     visual_meta["visual_similarity_score"] = 100.0
                     visual_meta["hamming_distance"] = 0
-                    reason = f"Exact byte match ({format_size(file_size)}) and date ({d_chk}) match All-Media asset {matched['uuid']} ({matched['original_filename']})"
-                    if visual_meta.get("matched_moment_name"):
-                        reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+                    reason = _annotate_match_reason(
+                        matched,
+                        f"Exact byte match ({format_size(file_size)}) and date ({d_chk}) match All-Media asset {matched['uuid']} ({matched['original_filename']})",
+                    )
                     return "duplicate", "identical", reason, matched, visual_meta
 
         # TIER 1C: Standalone exact byte-size duplicate (Photos Library UUID intake or exact size match)
@@ -584,14 +641,12 @@ class LibraryIndex:
                     if any(c_dt.startswith(d) for d in candidate_dates):
                         matched = c
                         break
-            visual_meta["matched_asset_uuid"] = matched["uuid"]
-            if matched.get("moment_name"):
-                visual_meta["matched_moment_name"] = matched["moment_name"]
             visual_meta["visual_similarity_score"] = 100.0
             visual_meta["hamming_distance"] = 0
-            reason = f"Exact byte match ({format_size(file_size)}) matches All-Media asset {matched['uuid']} ({matched['original_filename']})"
-            if visual_meta.get("matched_moment_name"):
-                reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+            reason = _annotate_match_reason(
+                matched,
+                f"Exact byte match ({format_size(file_size)}) matches All-Media asset {matched['uuid']} ({matched['original_filename']})",
+            )
             return "duplicate", "identical", reason, matched, visual_meta
 
         # ---------------------------------------------------------
@@ -632,15 +687,17 @@ class LibraryIndex:
 
                     if file_size <= lib_sz * 1.02:
                         # Intake file is smaller or essentially equal -> Library holds superior master!
-                        reason = f"Compressed duplicate of All-Media asset {lib_entry['uuid']} ({format_size(file_size)} vs {format_size(lib_sz)} in library, {pct:.1f}%; Library is superior)"
-                        if visual_meta.get("matched_moment_name"):
-                            reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+                        reason = _annotate_match_reason(
+                            lib_entry,
+                            f"Compressed duplicate of All-Media asset {lib_entry['uuid']} ({format_size(file_size)} vs {format_size(lib_sz)} in library, {pct:.1f}%; Library is superior)",
+                        )
                         return "duplicate", "compressed", reason, lib_entry, visual_meta
                     else:
                         # Intake file is significantly larger (>2%) -> Potential Upgrade Candidate!
-                        reason = f"🌟 Potential Upgrade: Incoming file is larger/higher quality ({format_size(file_size)} vs {format_size(lib_sz)} in All-Media, +{pct:.1f}%; Asset: {lib_entry['uuid']})"
-                        if visual_meta.get("matched_moment_name"):
-                            reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+                        reason = _annotate_match_reason(
+                            lib_entry,
+                            f"🌟 Potential Upgrade: Incoming file is larger/higher quality ({format_size(file_size)} vs {format_size(lib_sz)} in All-Media, +{pct:.1f}%; Asset: {lib_entry['uuid']})",
+                        )
                         return "review_similar", "upgrade_candidate", reason, lib_entry, visual_meta
 
         # ---------------------------------------------------------
@@ -715,28 +772,28 @@ class LibraryIndex:
                                 if file_size <= lib_sz * 1.02:
                                     # Library is superior or equal
                                     pct = ((file_size - lib_sz) / lib_sz * 100) if lib_sz else 0
-                                    reason = f"Visual duplicate of All-Media asset {best_match['uuid']} ({best_match['original_filename']}) - {best_sim:.1f}% match (dist {min_dist}), {format_size(file_size)} vs {format_size(lib_sz)} in library ({pct:+.1f}%); Library is superior"
-                                    if visual_meta.get("matched_moment_name"):
-                                        reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+                                    reason = _annotate_match_reason(
+                                        best_match,
+                                        f"Visual duplicate of All-Media asset {best_match['uuid']} ({best_match['original_filename']}) - {best_sim:.1f}% match (dist {min_dist}), {format_size(file_size)} vs {format_size(lib_sz)} in library ({pct:+.1f}%); Library is superior",
+                                    )
                                     return "duplicate", "visual_duplicate", reason, best_match, visual_meta
                                 else:
                                     # Intake file is higher quality / larger!
                                     pct = ((file_size - lib_sz) / lib_sz * 100) if lib_sz else 0
-                                    reason = f"🌟 Visual Upgrade Candidate: Higher quality ({format_size(file_size)} vs {format_size(lib_sz)} in library, +{pct:.1f}%) matching asset {best_match['uuid']} ({best_match['original_filename']}) with {best_sim:.1f}% visual match (dist {min_dist})"
-                                    if visual_meta.get("matched_moment_name"):
-                                        reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+                                    reason = _annotate_match_reason(
+                                        best_match,
+                                        f"🌟 Visual Upgrade Candidate: Higher quality ({format_size(file_size)} vs {format_size(lib_sz)} in library, +{pct:.1f}%) matching asset {best_match['uuid']} ({best_match['original_filename']}) with {best_sim:.1f}% visual match (dist {min_dist})",
+                                    )
                                     return "review_similar", "upgrade_candidate", reason, best_match, visual_meta
 
                             elif 4 <= min_dist <= 8:
                                 # Visually Similar Photo / Burst / Moment Sibling (87.5% - 93.8% match)
-                                visual_meta["matched_asset_uuid"] = best_match["uuid"]
-                                if best_match.get("moment_name"):
-                                    visual_meta["matched_moment_name"] = best_match["moment_name"]
                                 visual_meta["visual_similarity_score"] = round(best_sim, 2)
                                 visual_meta["hamming_distance"] = min_dist
-                                reason = f"Visually similar photo to All-Media asset {best_match['uuid']} ({best_match['original_filename']}) - {best_sim:.1f}% match (dist {min_dist})"
-                                if visual_meta.get("matched_moment_name"):
-                                    reason += f" [Moment: {visual_meta['matched_moment_name']}]"
+                                reason = _annotate_match_reason(
+                                    best_match,
+                                    f"Visually similar photo to All-Media asset {best_match['uuid']} ({best_match['original_filename']}) - {best_sim:.1f}% match (dist {min_dist})",
+                                )
                                 return "review_similar", "visual_similar", reason, best_match, visual_meta
 
         # ---------------------------------------------------------

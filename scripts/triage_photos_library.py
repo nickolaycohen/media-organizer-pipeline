@@ -16,14 +16,15 @@ Protections:
   - Records session history and asset classifications atomically in SQLite.
 """
 
+import argparse
+import json
 import os
-import sys
+import plistlib
+import re
 import shutil
 import sqlite3
-import argparse
+import sys
 import time
-import re
-import plistlib
 
 # Add project root and script dir to sys.path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
@@ -149,7 +150,7 @@ def load_photos_journal_metadata(library_path):
     return name_map, uuid_map
 
 
-def load_photos_library_metadata(library_path):
+def load_photos_library_metadata(library_path, favorites_out: set | None = None):
     """
     Attempts to read the internal Apple Photos SQLite database (Photos.sqlite or photos.db)
     or journal snapshots (Asset-snapshot.plj) from the library package. Returns a tuple of:
@@ -193,19 +194,31 @@ def load_photos_library_metadata(library_path):
         # 1. Modern macOS Photos (ZASSET or ZGENERICASSET + ZADDITIONALASSETATTRIBUTES)
         asset_table = "ZASSET" if "ZASSET" in existing_tables else ("ZGENERICASSET" if "ZGENERICASSET" in existing_tables else None)
         if asset_table:
-            cur.execute(f"SELECT Z_PK, ZUUID, ZFILENAME FROM {asset_table}")
+            tbl_cols = {r[1] for r in cur.execute(f"PRAGMA table_info({asset_table})").fetchall()}
+            fav_select = ", COALESCE(ZFAVORITE, 0)" if "ZFAVORITE" in tbl_cols else ", 0"
+            cur.execute(f"SELECT Z_PK, ZUUID, ZFILENAME{fav_select} FROM {asset_table}")
             asset_map = {}
-            for pk, uuid, fname in cur.fetchall():
+            fav_pks = set()
+            for pk, uuid, fname, zfav in cur.fetchall():
                 asset_map[pk] = (uuid, fname)
+                is_fav = bool(int(zfav or 0))
+                if is_fav:
+                    fav_pks.add(pk)
                 if uuid:
                     u_clean = uuid.upper()
                     uuid_map[uuid.lower()] = u_clean
+                    if is_fav and favorites_out is not None:
+                        favorites_out.add(uuid.lower())
                     if fname:
                         uuid_map[fname.lower()] = u_clean
                         stem = os.path.splitext(fname)[0]
                         uuid_map[stem.lower()] = u_clean
                         clean_stem = re.sub(r'_\d+$', '', stem)
                         uuid_map[clean_stem.lower()] = u_clean
+                        if is_fav and favorites_out is not None:
+                            favorites_out.add(fname.lower())
+                            favorites_out.add(stem.lower())
+                            favorites_out.add(clean_stem.lower())
 
             if "ZADDITIONALASSETATTRIBUTES" in existing_tables:
                 cur.execute("SELECT ZASSET, ZORIGINALFILENAME FROM ZADDITIONALASSETATTRIBUTES WHERE ZORIGINALFILENAME IS NOT NULL")
@@ -215,6 +228,9 @@ def load_photos_library_metadata(library_path):
                     orig_clean = orig_fname.strip()
                     if asset_pk in asset_map:
                         uuid, fname = asset_map[asset_pk]
+                        if asset_pk in fav_pks and favorites_out is not None:
+                            favorites_out.add(orig_clean.lower())
+                            favorites_out.add(os.path.splitext(orig_clean)[0].lower())
                         if uuid:
                             name_map[uuid.lower()] = orig_clean
                         if fname:
@@ -396,10 +412,13 @@ def triage_photos_library(library_path, lacie_dest_root=None, dell_dest_root=Non
         index = LibraryIndex(MEDIA_ORGANIZER_DB_PATH)
         index.load()
 
-        # Step 2: Index original filenames and UUID mappings if internal Photos SQLite database is available
-        original_names_map, uuid_map = load_photos_library_metadata(library_path)
+        # Step 2: Index original filenames, UUID mappings, and source favorites if internal Photos SQLite DB is available
+        source_favorites: set[str] = set()
+        original_names_map, uuid_map = load_photos_library_metadata(library_path, favorites_out=source_favorites)
         if original_names_map:
             print("   ✨ Original camera filenames will be restored for all evaluated and exported assets.")
+        if source_favorites:
+            print(f"   ⭐ Indexed {len(source_favorites):,} favorite lookup key(s) from source library for enrichment preservation.")
         print("   ✨ Fallback policy: Any asset without an original filename will use its extracted UUID.")
 
         # Discover candidate media files inside library originals/Masters
@@ -489,6 +508,8 @@ def triage_photos_library(library_path, lacie_dest_root=None, dell_dest_root=Non
         total_dup_bytes = 0
         total_review_bytes = 0
         total_new_bytes = 0
+        enrichment_transfers_to_apply: list[tuple[str, str]] = []
+        seen_transfer_uuids: set[str] = set()
 
         total_groups = len(grouped_by_stem)
         eval_start_time = time.time()
@@ -526,6 +547,23 @@ def triage_photos_library(library_path, lacie_dest_root=None, dell_dest_root=Non
                     moment_matched_count += len(file_group)
 
                 if cat == "duplicate":
+                    matched_uuid = matched.get("uuid") if matched else None
+                    if source_favorites and matched and matched_uuid and matched_uuid not in seen_transfer_uuids:
+                        p_stem = os.path.splitext(p_f)[0]
+                        orig_stem_chk = os.path.splitext(p_orig_f)[0]
+                        src_keys = {
+                            p_f.lower(),
+                            p_orig_f.lower(),
+                            p_stem.lower(),
+                            orig_stem_chk.lower(),
+                            re.sub(r'_\d+$', '', p_stem).lower(),
+                        }
+                        if any(k in source_favorites for k in src_keys) and not matched.get("apple_favorite"):
+                            seen_transfer_uuids.add(matched_uuid)
+                            matched["apple_favorite"] = 1
+                            enrichment_transfers_to_apply.append((matched_uuid, p_orig_f))
+                            reason += " [★ Source Favorite -> transferred to All-Media]"
+
                     if sub_type == "visual_duplicate":
                         visual_dup_count += len(file_group)
                         visual_dup_bytes += sum(it[4] for it in file_group)
@@ -833,12 +871,55 @@ def triage_photos_library(library_path, lacie_dest_root=None, dell_dest_root=Non
                         hamming_distance, perceptual_hash
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, asset_rows)
+
+                transferred_fav_cnt = 0
+                if enrichment_transfers_to_apply:
+                    cur.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS asset_dedup_merges (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            source_asset_id TEXT NOT NULL,
+                            keeper_asset_id TEXT NOT NULL,
+                            source_origin TEXT NOT NULL,
+                            transferred_flags_json TEXT NOT NULL,
+                            merged_at_utc TEXT NOT NULL DEFAULT (datetime('now'))
+                        )
+                        """
+                    )
+                    for target_uuid, src_fn in enrichment_transfers_to_apply:
+                        cur.execute(
+                            """
+                            UPDATE assets
+                            SET apple_favorite = 1, updated_at_utc = datetime('now')
+                            WHERE asset_id = ? AND COALESCE(apple_favorite, 0) = 0
+                            """,
+                            (target_uuid,),
+                        )
+                        if cur.rowcount > 0:
+                            transferred_fav_cnt += 1
+                        cur.execute(
+                            """
+                            INSERT INTO asset_dedup_merges
+                                (source_asset_id, keeper_asset_id, source_origin, transferred_flags_json)
+                            VALUES (?, ?, 'triage_photos_library', ?)
+                            """,
+                            (src_fn, target_uuid, json.dumps(["Apple Fav"])),
+                        )
+
                 db_conn.commit()
-                logger.info(f"💾 Logged triage session '{triage_id}' and {len(asset_rows):,} asset records in DB.")
+                logger.info(
+                    f"💾 Logged triage session '{triage_id}', {len(asset_rows):,} asset records, "
+                    f"and {transferred_fav_cnt:,} transferred Favorite(s) in DB."
+                )
             except Exception as e:
                 logger.error(f"Failed to update triage session in DB: {e}")
             finally:
                 db_conn.close()
+        elif dry_run and enrichment_transfers_to_apply:
+            print(
+                f"⭐ [DRY-RUN] Would transfer {len(enrichment_transfers_to_apply):,} Source Apple Favorite(s) "
+                "onto matched All-Media assets."
+            )
 
         print(f"✅ Triage Complete! [Triage ID: {triage_id}]")
         print(f"   Destination Hierarchy: {session_dest_desc}")

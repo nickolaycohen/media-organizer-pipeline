@@ -70,9 +70,52 @@ APPLE_PHOTOS_DERIVATIVES_PATH = os.path.join(APPLE_PHOTOS_LIBRARY_PATH, "resourc
 
 DEFAULT_MODEL = "buffalo_l"
 DEFAULT_THRESHOLD = 0.42
+DEFAULT_LOW_SAMPLE_THRESHOLD = 0.52
 DEFAULT_MARGIN = 0.05
 MAX_IMAGE_SIDE = 1280
 DERIVATIVE_SUFFIXES = ("_1_102_o.jpeg", "_1_105_c.jpeg", "_1_100_o.jpeg")
+MAX_SAMPLES_PER_BUCKET = 80
+
+PERSON_NAME_ALIASES: dict[str, str] = {
+    "nickolay cohen": "Nickolay",
+    "milena cohen": "Milena",
+    "roberto cohen": "Roberto",
+    "nina sokolova": "Nina",
+    "nikol": "Nicol",
+    "georgui ivanov": "Georgi Ivanov",
+    "vidiarth": "Vidyarth",
+    "lili marie komitski": "Lili-Marie",
+    "cohen samouil": "Cohen Samouil+",
+}
+
+PHOTOS_DB_CANDIDATES = (
+    os.path.join(APPLE_PHOTOS_LIBRARY_PATH, "database", "Photos.sqlite"),
+    "/Users/nickolaycohen/Photos Library DB/All-Media-Extreme/database/Photos.sqlite",
+    "/Volumes/Macintosh HD/Users/nickolaycohen/Photos Library DB/All-Media-Extreme/database/Photos.sqlite",
+)
+
+
+def normalize_person_name(raw: Optional[str]) -> str:
+    clean = re.sub(r"\s+", " ", (raw or "").strip())
+    if not clean:
+        return ""
+    return PERSON_NAME_ALIASES.get(clean.lower(), clean)
+
+
+def _commit_with_retry(conn: sqlite3.Connection, max_retries: int = 6) -> None:
+    delays = (1.0, 2.0, 4.0, 8.0, 10.0, 15.0)
+    for attempt in range(max_retries + 1):
+        try:
+            conn.commit()
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < max_retries:
+                wait_s = delays[min(attempt, len(delays) - 1)]
+                _log(f"SQLite busy ({exc}); retrying commit in {wait_s:.0f}s ({attempt + 1}/{max_retries})...")
+                time.sleep(wait_s)
+                continue
+            raise
 
 STOP_REQUESTED = False
 
@@ -289,28 +332,32 @@ def _norm_emb(vec: np.ndarray) -> Optional[np.ndarray]:
     return v / n
 
 
-def _load_prototypes(conn: sqlite3.Connection) -> tuple[list[str], Optional[np.ndarray]]:
-    """Return (person_names_parallel_list, L2-normalized matrix [P, 512])."""
+def _load_prototypes(conn: sqlite3.Connection) -> tuple[list[str], Optional[np.ndarray], dict[str, int]]:
+    """Return (person_names_parallel_list, L2-normalized matrix [P, 512], max_sample_count_by_person)."""
     rows = conn.execute(
-        "SELECT person_name, embedding FROM people_prototypes WHERE embedding IS NOT NULL AND TRIM(COALESCE(person_name, '')) != ''"
+        "SELECT person_name, embedding, COALESCE(sample_count, 1) FROM people_prototypes WHERE embedding IS NOT NULL AND TRIM(COALESCE(person_name, '')) != ''"
     ).fetchall()
     names: list[str] = []
     vecs: list[np.ndarray] = []
-    for pname, blob in rows:
+    sample_counts: dict[str, int] = {}
+    for pname, blob, scnt in rows:
         if not pname or not blob:
             continue
         v = _norm_emb(np.frombuffer(blob, dtype=np.float32))
         if v is not None:
-            names.append(str(pname).strip())
+            nm = str(pname).strip()
+            names.append(nm)
             vecs.append(v)
+            sc = int(scnt or 1)
+            if sc > sample_counts.get(nm, 0):
+                sample_counts[nm] = sc
     if not vecs:
-        return [], None
-    # Verify uniform dim
+        return [], None, {}
     dim = vecs[0].shape[0]
     filtered = [(n, v) for n, v in zip(names, vecs) if v.shape[0] == dim]
     if not filtered:
-        return [], None
-    return [x[0] for x in filtered], np.vstack([x[1] for x in filtered])
+        return [], None, {}
+    return [x[0] for x in filtered], np.vstack([x[1] for x in filtered]), sample_counts
 
 
 def match_embedding(
@@ -319,6 +366,7 @@ def match_embedding(
     proto_matrix: Optional[np.ndarray],
     threshold: float = DEFAULT_THRESHOLD,
     margin: float = DEFAULT_MARGIN,
+    sample_counts: Optional[dict[str, int]] = None,
 ) -> tuple[Optional[str], float]:
     if proto_matrix is None or not proto_names:
         return None, 0.0
@@ -333,7 +381,12 @@ def match_embedding(
             best_by_person[pname] = sc
     ranked = sorted(best_by_person.items(), key=lambda kv: kv[1], reverse=True)
     best_name, best_sim = ranked[0]
-    if best_sim < threshold:
+    req_thresh = (
+        max(threshold, DEFAULT_LOW_SAMPLE_THRESHOLD)
+        if sample_counts and sample_counts.get(best_name, 0) < 3
+        else threshold
+    )
+    if best_sim < req_thresh:
         return None, round(float(best_sim), 4)
     if len(ranked) >= 2 and (best_sim - ranked[1][1]) < margin:
         return None, round(float(best_sim), 4)
@@ -361,6 +414,7 @@ def _extract_and_store_for_asset(
     threshold: float,
     margin: float,
     model_name: str = DEFAULT_MODEL,
+    sample_counts: Optional[dict[str, int]] = None,
 ) -> tuple[int, int, str]:
     img_path = _resolve_image_path(asset_id, zdir, zfilename)
     if not img_path:
@@ -429,7 +483,7 @@ def _extract_and_store_for_asset(
             person_name, conf = manual_rows[idx]
             manual_flag = 1
         else:
-            person_name, conf = match_embedding(emb, proto_names, proto_matrix, threshold, margin)
+            person_name, conf = match_embedding(emb, proto_names, proto_matrix, threshold, margin, sample_counts)
             manual_flag = 0
         if person_name:
             named_count += 1
@@ -469,14 +523,77 @@ def _extract_and_store_for_asset(
     return stored_count, named_count, "ok"
 
 
-def rebuild_people_prototypes_from_db(conn: sqlite3.Connection) -> int:
-    """Rebuild multi-decade centroids in people_prototypes purely from stored embeddings."""
-    buckets: dict[tuple[str, str], list[np.ndarray]] = {}
-
-    # 1) All manually verified InsightFace assignments
-    for pname, blob, dt_utc in conn.execute(
+def _load_apple_photos_named_faces() -> dict[str, list[tuple[str, Optional[float], Optional[float], float]]]:
+    """Read named human faces from All-Media LIVE Photos.sqlite (fallback: legacy replica)."""
+    photos_db_path = next((p for p in PHOTOS_DB_CANDIDATES if p and os.path.exists(p)), None)
+    if not photos_db_path:
+        _log("No accessible All-Media Photos.sqlite found for Apple face seeding.")
+        return {}
+    by_uuid: dict[str, list[tuple[str, Optional[float], Optional[float], float]]] = {}
+    pconn = None
+    try:
+        try:
+            pconn = sqlite3.connect(f"file:{photos_db_path}?mode=ro", uri=True, timeout=5)
+        except sqlite3.OperationalError:
+            pconn = sqlite3.connect(f"file:{photos_db_path}?mode=ro&immutable=1", uri=True, timeout=5)
+        pcur = pconn.cursor()
+        sql = """
+            SELECT a.ZUUID,
+                   COALESCE(NULLIF(TRIM(pe.ZFULLNAME), ''), TRIM(pe.ZDISPLAYNAME)),
+                   df.ZCENTERX,
+                   df.ZCENTERY,
+                   COALESCE(df.ZQUALITY, 0.0)
+            FROM ZDETECTEDFACE df
+            JOIN ZASSET a ON a.Z_PK = df.ZASSETFORFACE
+            JOIN ZPERSON pe ON pe.Z_PK = df.ZPERSONFORFACE
+            WHERE COALESCE(df.ZDETECTIONTYPE, 1) = 1
+              AND COALESCE(pe.ZDETECTIONTYPE, 1) = 1
+              AND COALESCE(df.ZHIDDEN, 0) = 0
+              AND COALESCE(df.ZISINTRASH, 0) = 0
+              AND COALESCE(a.ZTRASHEDSTATE, 0) = 0
+              AND TRIM(COALESCE(pe.ZFULLNAME, pe.ZDISPLAYNAME, '')) != ''
         """
-        SELECT af.person_name, af.embedding, COALESCE(a.date_created_utc, '')
+        total_rows = 0
+        for z_uuid, raw_nm, cx, cy, zq in pcur.execute(sql).fetchall():
+            if not z_uuid or not raw_nm:
+                continue
+            p_clean = normalize_person_name(raw_nm)
+            if not p_clean:
+                continue
+            cx_f = float(cx) if cx is not None else None
+            cy_f = float(cy) if cy is not None else None
+            by_uuid.setdefault(str(z_uuid).strip(), []).append((p_clean, cx_f, cy_f, float(zq or 0.0)))
+            total_rows += 1
+        _log(f"Loaded {total_rows:,} named human faces across {len(by_uuid):,} photos from {photos_db_path}")
+    except Exception as exc:
+        _log(f"Warning: could not read named faces from {photos_db_path}: {exc}")
+    finally:
+        if pconn is not None:
+            try:
+                pconn.close()
+            except Exception:
+                pass
+    return by_uuid
+
+
+def rebuild_people_prototypes_from_db(conn: sqlite3.Connection) -> int:
+    """Rebuild multi-decade centroids in people_prototypes from manual_verified, All-Media LIVE ZPERSON, and asset_people."""
+    # bucket[(person_name, decade_bucket)] = list of (quality, norm_vec)
+    buckets: dict[tuple[str, str], list[tuple[float, np.ndarray]]] = {}
+    seen_fids: dict[tuple[str, str], set[int]] = {}
+
+    def _add_sample(p_name: str, dec: str, fid: int, qual: float, vec: np.ndarray) -> None:
+        for key in ((p_name, dec), (p_name, "all")):
+            s = seen_fids.setdefault(key, set())
+            if fid in s:
+                continue
+            s.add(fid)
+            buckets.setdefault(key, []).append((qual, vec))
+
+    # 1) All manually verified InsightFace assignments (highest priority)
+    for fid, pname, blob, fqual, dt_utc in conn.execute(
+        """
+        SELECT af.id, af.person_name, af.embedding, COALESCE(af.face_quality, 0.5), COALESCE(a.date_created_utc, '')
         FROM asset_faces af
         LEFT JOIN assets a ON a.asset_id = af.asset_id
         WHERE af.manual_verified = 1
@@ -487,15 +604,85 @@ def rebuild_people_prototypes_from_db(conn: sqlite3.Connection) -> int:
         v = _norm_emb(np.frombuffer(blob, dtype=np.float32))
         if v is None:
             continue
-        p_clean = re.sub(r"\s+", " ", str(pname).strip())
-        dec = _decade_bucket(dt_utc)
-        buckets.setdefault((p_clean, dec), []).append(v)
-        buckets.setdefault((p_clean, "all"), []).append(v)
+        p_clean = normalize_person_name(pname)
+        if not p_clean:
+            continue
+        _add_sample(p_clean, _decade_bucket(dt_utc), int(fid), float(fqual or 0.5) + 1.0, v)
 
-    # 2) Single-face photos confirmed by Apple Photos in asset_people (high-confidence clean seeds)
-    for pname, blob, dt_utc in conn.execute(
+    # 2) All-Media LIVE ZPERSON + ZDETECTEDFACE matched to already-extracted asset_faces
+    apple_by_uuid = _load_apple_photos_named_faces()
+    if apple_by_uuid:
+        local_faces_by_aid: dict[str, list[tuple[int, float, float, float, Optional[float], Optional[float], bytes]]] = {}
+        local_date_by_aid: dict[str, str] = {}
+        for fid, aid, bbox_js, det_s, fqual, blob, dt_utc in conn.execute(
+            """
+            SELECT af.id, af.asset_id, af.bbox_json, COALESCE(af.det_score, 0.0),
+                   COALESCE(af.face_quality, 0.0), af.embedding, COALESCE(a.date_created_utc, '')
+            FROM asset_faces af
+            LEFT JOIN assets a ON a.asset_id = af.asset_id
+            WHERE af.embedding IS NOT NULL
+            """
+        ).fetchall():
+            if not aid or aid not in apple_by_uuid:
+                continue
+            cx_l = cy_l = None
+            if bbox_js:
+                try:
+                    bb = json.loads(bbox_js)
+                    if len(bb) == 4:
+                        cx_l = (float(bb[0]) + float(bb[2])) * 0.5
+                        cy_l = (float(bb[1]) + float(bb[3])) * 0.5
+                except Exception:
+                    pass
+            local_faces_by_aid.setdefault(aid, []).append((int(fid), float(det_s), float(fqual), 0.0, cx_l, cy_l, blob))
+            if aid not in local_date_by_aid:
+                local_date_by_aid[aid] = dt_utc or ""
+
+        paired_single = 0
+        paired_bbox = 0
+        for aid, af_list in local_faces_by_aid.items():
+            ap_list = apple_by_uuid.get(aid) or []
+            if not ap_list:
+                continue
+            dec = _decade_bucket(local_date_by_aid.get(aid, ""))
+            if len(af_list) == 1 and len(ap_list) == 1:
+                fid, det_s, fqual, _, _, _, blob = af_list[0]
+                p_clean, _acx, _acy, _aq = ap_list[0]
+                if det_s >= 0.70 and fqual >= 0.45:
+                    v = _norm_emb(np.frombuffer(blob, dtype=np.float32))
+                    if v is not None:
+                        _add_sample(p_clean, dec, fid, fqual, v)
+                        paired_single += 1
+            else:
+                # Multi-face bbox center match (Apple ZCENTERY is bottom-origin -> flip to top-origin)
+                for p_clean, acx, acy, _aq in ap_list:
+                    if acx is None or acy is None:
+                        continue
+                    ay = 1.0 - acy
+                    dists: list[tuple[float, tuple]] = []
+                    for lf in af_list:
+                        fid, det_s, fqual, _, lcx, lcy, blob = lf
+                        if lcx is None or lcy is None:
+                            continue
+                        d = math.hypot(acx - lcx, ay - lcy)
+                        dists.append((d, lf))
+                    if not dists:
+                        continue
+                    dists.sort(key=lambda x: x[0])
+                    best_d, best_lf = dists[0]
+                    second_d = dists[1][0] if len(dists) >= 2 else 999.0
+                    fid, det_s, fqual, _, _, _, blob = best_lf
+                    if best_d <= 0.12 and (second_d - best_d) >= 0.04 and det_s >= 0.70 and fqual >= 0.45:
+                        v = _norm_emb(np.frombuffer(blob, dtype=np.float32))
+                        if v is not None:
+                            _add_sample(p_clean, dec, fid, fqual, v)
+                            paired_bbox += 1
+        _log(f"Paired All-Media LIVE faces to InsightFace embeddings: single={paired_single:,}, bbox={paired_bbox:,}")
+
+    # 3) Single-face photos confirmed by Media Organizer in asset_people (catches extra people like Julian Radkov / Joshua Goldstein)
+    for fid, pname, blob, fqual, dt_utc in conn.execute(
         """
-        SELECT ap.person_name, af.embedding, COALESCE(a.date_created_utc, '')
+        SELECT af.id, ap.person_name, af.embedding, COALESCE(af.face_quality, 0.5), COALESCE(a.date_created_utc, '')
         FROM asset_people ap
         JOIN asset_faces af ON af.asset_id = ap.asset_id
         JOIN asset_face_scan_status ss ON ss.asset_id = ap.asset_id AND ss.face_count = 1
@@ -511,16 +698,18 @@ def rebuild_people_prototypes_from_db(conn: sqlite3.Connection) -> int:
         v = _norm_emb(np.frombuffer(blob, dtype=np.float32))
         if v is None:
             continue
-        p_clean = re.sub(r"\s+", " ", str(pname).strip())
-        dec = _decade_bucket(dt_utc)
-        buckets.setdefault((p_clean, dec), []).append(v)
-        buckets.setdefault((p_clean, "all"), []).append(v)
+        p_clean = normalize_person_name(pname)
+        if not p_clean:
+            continue
+        _add_sample(p_clean, _decade_bucket(dt_utc), int(fid), float(fqual or 0.5), v)
 
     conn.execute("DELETE FROM people_prototypes")
     count = 0
-    for (p_clean, dec), vecs in buckets.items():
-        if not vecs:
+    for (p_clean, dec), items in buckets.items():
+        if not items:
             continue
+        items_sorted = sorted(items, key=lambda x: x[0], reverse=True)[:MAX_SAMPLES_PER_BUCKET]
+        vecs = [v for _, v in items_sorted]
         dim = vecs[0].shape[0]
         aligned = [v for v in vecs if v.shape[0] == dim]
         if not aligned:
@@ -536,7 +725,7 @@ def rebuild_people_prototypes_from_db(conn: sqlite3.Connection) -> int:
             (p_clean, dec, centroid.astype(np.float32).tobytes(), len(aligned)),
         )
         count += 1
-    conn.commit()
+    _commit_with_retry(conn)
     return count
 
 
@@ -617,40 +806,105 @@ def rematch_unverified_faces(
     threshold: float = DEFAULT_THRESHOLD,
     margin: float = DEFAULT_MARGIN,
 ) -> tuple[int, int]:
-    """Vectorized cosine re-match of all unverified stored embeddings against people_prototypes."""
-    proto_names, proto_matrix = _load_prototypes(conn)
+    """Fast chunked-matrix cosine re-match of all unverified stored embeddings against people_prototypes."""
+    proto_names, proto_matrix, sample_counts = _load_prototypes(conn)
     if proto_matrix is None or not proto_names:
         return 0, 0
+
+    unique_people = sorted(set(proto_names))
+    p_idx_groups: list[list[int]] = [[] for _ in unique_people]
+    p_to_uidx = {p: i for i, p in enumerate(unique_people)}
+    for j, nm in enumerate(proto_names):
+        p_idx_groups[p_to_uidx[nm]].append(j)
+    req_thresholds = np.array(
+        [
+            max(threshold, DEFAULT_LOW_SAMPLE_THRESHOLD) if sample_counts.get(p, 0) < 3 else threshold
+            for p in unique_people
+        ],
+        dtype=np.float32,
+    )
+    dim = proto_matrix.shape[1]
+    proto_t = proto_matrix.T  # [dim, P]
+
     rows = conn.execute(
         "SELECT id, asset_id, embedding, person_name FROM asset_faces WHERE manual_verified = 0 AND embedding IS NOT NULL"
     ).fetchall()
     if not rows:
         return 0, 0
+
     updates: list[tuple[Optional[str], float, int]] = []
     touched_assets: set[str] = set()
     newly_matched = 0
-    for fid, aid, blob, old_name in rows:
-        v = _norm_emb(np.frombuffer(blob, dtype=np.float32))
-        if v is None:
+    chunk_sz = 4096
+    for off in range(0, len(rows), chunk_sz):
+        chunk = rows[off : off + chunk_sz]
+        valid_meta: list[tuple[int, str, Optional[str]]] = []
+        valid_vecs: list[np.ndarray] = []
+        for fid, aid, blob, old_name in chunk:
+            v = _norm_emb(np.frombuffer(blob, dtype=np.float32))
+            if v is not None and v.shape[0] == dim:
+                valid_meta.append((int(fid), str(aid), old_name))
+                valid_vecs.append(v)
+        if not valid_vecs:
             continue
-        new_name, conf = match_embedding(v, proto_names, proto_matrix, threshold, margin)
-        if new_name != old_name:
-            updates.append((new_name, conf, int(fid)))
-            touched_assets.add(str(aid))
-            if new_name and not old_name:
-                newly_matched += 1
+        emb_mat = np.vstack(valid_vecs)  # [N, dim]
+        sims_all = emb_mat @ proto_t  # [N, P]
+        n_rows = sims_all.shape[0]
+        person_sims = np.empty((n_rows, len(unique_people)), dtype=np.float32)
+        for uidx, cols in enumerate(p_idx_groups):
+            if len(cols) == 1:
+                person_sims[:, uidx] = sims_all[:, cols[0]]
+            else:
+                person_sims[:, uidx] = np.max(sims_all[:, cols], axis=1)
+
+        if len(unique_people) >= 2:
+            top2_idx = np.argpartition(person_sims, -2, axis=1)[:, -2:]
+            row_arange = np.arange(n_rows)
+            s0 = person_sims[row_arange, top2_idx[:, 0]]
+            s1 = person_sims[row_arange, top2_idx[:, 1]]
+            swap = s1 > s0
+            best_uidx = np.where(swap, top2_idx[:, 1], top2_idx[:, 0])
+            best_sim = np.where(swap, s1, s0)
+            second_sim = np.where(swap, s0, s1)
+        else:
+            best_uidx = np.zeros(n_rows, dtype=np.int64)
+            best_sim = person_sims[:, 0]
+            second_sim = np.full(n_rows, -1.0, dtype=np.float32)
+
+        for i in range(n_rows):
+            fid, aid, old_name = valid_meta[i]
+            bu = int(best_uidx[i])
+            bs = float(best_sim[i])
+            ss = float(second_sim[i])
+            if bs >= float(req_thresholds[bu]) and (len(unique_people) < 2 or (bs - ss) >= margin):
+                new_name: Optional[str] = unique_people[bu]
+            else:
+                new_name = None
+            if new_name != old_name:
+                updates.append((new_name, round(bs, 4), fid))
+                touched_assets.add(aid)
+                if new_name and not old_name:
+                    newly_matched += 1
+
     if updates:
-        conn.executemany(
-            "UPDATE asset_faces SET person_name = ?, match_confidence = ? WHERE id = ?",
-            updates,
+        _log(f"Applying {len(updates):,} face identity update(s) across {len(touched_assets):,} photo(s)...")
+        for off in range(0, len(updates), 5000):
+            conn.executemany(
+                "UPDATE asset_faces SET person_name = ?, match_confidence = ? WHERE id = ?",
+                updates[off : off + 5000],
+            )
+        _commit_with_retry(conn)
+        conn.execute(
+            """
+            UPDATE asset_face_scan_status
+            SET named_count = COALESCE((
+                SELECT COUNT(*) FROM asset_faces af
+                WHERE af.asset_id = asset_face_scan_status.asset_id
+                  AND TRIM(COALESCE(af.person_name, '')) != ''
+            ), 0)
+            """
         )
-        for aid in touched_assets:
-            nc = conn.execute(
-                "SELECT COUNT(*) FROM asset_faces WHERE asset_id = ? AND TRIM(COALESCE(person_name, '')) != ''",
-                (aid,),
-            ).fetchone()[0]
-            conn.execute("UPDATE asset_face_scan_status SET named_count = ? WHERE asset_id = ?", (int(nc), aid))
-        conn.commit()
+        _commit_with_retry(conn)
     return len(updates), newly_matched
 
 
@@ -767,8 +1021,8 @@ def main() -> int:
     }
     _write_status(status)
 
-    conn = sqlite3.connect(args.db_path, timeout=30)
-    conn.execute("PRAGMA busy_timeout = 30000")
+    conn = sqlite3.connect(args.db_path, timeout=120)
+    conn.execute("PRAGMA busy_timeout = 120000")
     try:
         conn.execute("PRAGMA journal_mode = WAL")
     except sqlite3.Error:
@@ -802,7 +1056,7 @@ def main() -> int:
             _write_status(status)
             return 0
 
-        proto_names, proto_matrix = _load_prototypes(conn)
+        proto_names, proto_matrix, proto_sample_counts = _load_prototypes(conn)
         pending, already_scanned = _query_target_assets(conn, args.scope, args.moment_name, args.force, args.limit)
         total_target = already_scanned + len(pending) if not args.limit else len(pending)
         if args.limit:
@@ -823,14 +1077,14 @@ def main() -> int:
             if STOP_REQUESTED:
                 break
             fc, nc, st = _extract_and_store_for_asset(
-                conn, app, aid, zdir, zfn, proto_names, proto_matrix, args.threshold, args.margin, DEFAULT_MODEL
+                conn, app, aid, zdir, zfn, proto_names, proto_matrix, args.threshold, args.margin, DEFAULT_MODEL, proto_sample_counts
             )
             processed += 1
             faces_tot += fc
             named_tot += nc
             now = time.perf_counter()
             if processed % 10 == 0 or (now - last_flush) >= 2.0:
-                conn.commit()
+                _commit_with_retry(conn)
                 elapsed = max(0.001, now - t_start)
                 rate = processed / elapsed
                 remaining = max(0, len(pending) - processed)
@@ -844,7 +1098,7 @@ def main() -> int:
                 _write_status(status)
                 last_flush = now
 
-        conn.commit()
+        _commit_with_retry(conn)
         elapsed = max(0.001, time.perf_counter() - t_start)
         rate = processed / elapsed
         status["processed_this_run"] = processed

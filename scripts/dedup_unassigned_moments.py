@@ -23,6 +23,7 @@ import subprocess
 import sys
 import time
 from datetime import datetime, timedelta
+from urllib.parse import unquote
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
@@ -66,7 +67,14 @@ PHASH_MAX_HAMMING_DIST = 3
 
 
 def normalize_filename_stem(filename: str) -> str:
-    stem = os.path.splitext(filename or "")[0].strip().lower()
+    raw = filename or ""
+    for _ in range(4):
+        decoded = unquote(raw)
+        if decoded == raw:
+            break
+        raw = decoded
+    stem = os.path.splitext(raw)[0].strip().lower()
+    stem = re.sub(r"\s+", " ", stem)
     while True:
         cleaned = COPY_SUFFIX_RE.sub("", stem).strip()
         if cleaned == stem:
@@ -296,7 +304,8 @@ def select_keeper_for_group(members: list[dict], target_threshold: float) -> dic
         pixels = (m.get("width") or 0) * (m.get("height") or 0)
         pixel_bucket = int(pixels // 100000)
         ext_prio = EXTENSION_PRIORITY.get(ext, 99)
-        clean_name = 0 if has_copy_suffix(m.get("filename") or "") else 1
+        fn_raw = m.get("filename") or ""
+        clean_name = 0 if (has_copy_suffix(fn_raw) or unquote(fn_raw) != fn_raw) else 1
         enrichment_score = (
             (4 if m.get("apple_featured") else 0)
             + (3 if m.get("google_favorite") else 0)
